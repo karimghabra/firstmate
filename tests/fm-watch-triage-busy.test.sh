@@ -1895,7 +1895,7 @@ test_exit_picker_wedge_keeps_climbing() {
   pid=$!
   wait_for_exit "$pid" 100 || fail "the third picker wedge did not escalate: $(cat "$out")"
   grep -F 'possible wedge, escalation 3' "$out" >/dev/null || fail "the ladder did not reach escalation 3: $(cat "$out")"
-  grep -F 'demand-deep-inspection: same pane has wedge-escalated 3 times in a row - do not re-absorb on the run-step/pane state alone, blocked-on-prompt: Claude background-task exit picker' \
+  grep -F 'demand-deep-inspection: same pane has wedge-escalated 3 times in a row - do not re-absorb on the run-step/pane state alone; read the pane and confirm the worker itself is moving, blocked-on-prompt: Claude background-task exit picker' \
     "$out" >/dev/null || fail "the dialog name was not after demand-deep-inspection: $(cat "$out")"
   n=$(cat "$state/.wedge-escalations-$key" 2>/dev/null || echo 0)
   [ "$n" -eq 3 ] || fail "the escalation count was $n, not 3"
