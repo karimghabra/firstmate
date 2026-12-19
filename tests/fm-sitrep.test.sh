@@ -184,7 +184,7 @@ EOF
   record_idle "$home/state" stuck-task
   printf 'blocked: the test database credential is missing\n' > "$home/state/stuck-task.status"
   printf 'fm-stuck-task 300\n' >> "$home/live-windows"
-  # Endpoint gone with no stand-down: a worker that stopped responding.
+  # Endpoint gone with no park record: still parked on purpose, with no date.
   fm_write_meta "$home/state/gone-task.meta" \
     "window=firstmate:fm-gone-task" \
     "worktree=$home/projects/gone-wt" \
@@ -205,7 +205,7 @@ EOF
     "kind=ship" \
     "mode=no-mistakes" \
     "yolo=off"
-  # Stopped on purpose: endpoint gone and a stand-down record.
+  # Stopped on purpose: endpoint gone and a park record naming when.
   fm_write_meta "$home/state/parked-task.meta" \
     "window=firstmate:fm-parked-task" \
     "worktree=$home/projects/parked-wt" \
@@ -214,8 +214,8 @@ EOF
     "kind=ship" \
     "mode=no-mistakes" \
     "yolo=off"
-  printf 'recorded=%s\nreason=waiting for the upstream release\n' "$((NOW_EPOCH - 86400))" > "$home/state/parked-task.stood-down"
-  printf 'stood-down: waiting for the upstream release\n' > "$home/state/parked-task.status"
+  printf 'parked_at=%s outcome=stopped\n' "$((NOW_EPOCH - 86400))" > "$home/state/parked-task.control-parked"
+  printf 'paused: waiting for the upstream release\n' > "$home/state/parked-task.status"
 }
 
 run_sitrep() {  # <home> <fakebin> [args...]
@@ -236,6 +236,27 @@ fixture() {
     FIX_BIN=$(make_fakebin "$FIX_HOME")
   fi
   machine_files "$FIX_HOME" 16000000 12000000 1.50
+}
+
+test_gone_agent_reads_as_parked() {
+  local out
+  fixture
+  out=$(run_sitrep "$FIX_HOME" "$FIX_BIN" --json) || fail "sitrep --json must succeed"
+  printf '%s' "$out" | jq -e '
+    [.parked[].id] | index("gone-task") != null and index("parked-task") != null
+  ' >/dev/null || fail "both stopped workers must be parked: $(printf '%s' "$out" | jq -c '[.parked[].id]')"
+  printf '%s' "$out" | jq -e '
+    (.parked[] | select(.id == "parked-task")).since == "2026-07-24 00:00:00Z"
+  ' >/dev/null || fail "a park record must date the stop: $(printf '%s' "$out" | jq -c '.parked')"
+  printf '%s' "$out" | jq -e '
+    (.parked[] | select(.id == "gone-task")).since == null
+  ' >/dev/null || fail "a stop with no record must be parked with no date"
+  printf '%s' "$out" | jq -e '
+    [.items[] | select(.id == "gone-task" or .id == "parked-task") | .phrase] | unique == ["parked on purpose"]
+  ' >/dev/null || fail "a gone agent must not read as a worker that stopped responding: $(printf '%s' "$out" | jq -c '[.items[] | {id, phrase}]')"
+  out=$(run_sitrep "$FIX_HOME" "$FIX_BIN")
+  assert_not_contains "$out" "stopped responding" "a deliberately stopped worker must not be reported as unresponsive"
+  pass "an agent that is gone reads as parked on purpose, dated when a park record says so"
 }
 
 test_project_classification() {
@@ -298,11 +319,11 @@ test_human_report() {
   assert_contains "$out" "deferred until 2026-12-01" "a deferred decision must say until when"
   assert_contains "$out" "OVERDUE 6d:" "the project row must flag its overdue decision"
   assert_contains "$out" "Legend:" "a legend line must explain the status words"
-  assert_contains "$out" "waiting for the upstream release" "parked work must show why it was stopped"
+  assert_contains "$out" "tune the cache (since 2026-07-24)" "parked work must say when it was stopped"
   assert_contains "$out" "https://github.com/example/alpha/pull/7" "recently finished work must keep its PR URL"
   assert_contains "$out" "sample-model-1 (high)" "workers must show their recorded model"
-  assert_not_contains "$out" "stood-down" "the report must not use internal state labels"
-  pass "human report carries verdict, overdue ages, legend, parked reasons and finished links"
+  assert_not_contains "$out" "control-parked" "the report must not use internal state labels"
+  pass "human report carries verdict, overdue ages, legend, park dates and finished links"
 }
 
 test_decision_text_length() {
@@ -632,6 +653,7 @@ test_usage() {
 }
 
 test_project_classification
+test_gone_agent_reads_as_parked
 test_decisions_listing
 test_human_report
 test_decision_text_length

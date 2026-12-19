@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# Apply one primary-authoritative inherited item inside the selected remote home.
+# Apply primary-authoritative inherited material or query remote generations.
 #
 # Usage:
 #   fm-remote-inherit.sh put <allowlisted-relative-path> <bytes> <sha256> <generation> < stdin
 #   fm-remote-inherit.sh absent <allowlisted-relative-path> 0 <empty-sha256> <generation>
+#   fm-remote-inherit.sh generation
 #
 # Only the inherited-material allowlist is writable or removable. Writes are
-# atomic ordinary-file replacements. Divergent shared data-file bytes are
-# quarantined before replacement or removal and its converged copy is read-only.
+# atomic ordinary-file replacements. data/captain-shared.md is read-only and is
+# quarantined before removal or before replacing bytes not last published here.
+# The generation query prints the maximum committed generation across this code
+# root's allowlist, or zero when no records exist. It locks and validates each
+# record and refuses unsafe, unreadable, or malformed state.
 set -eu
 
 FM_HOME=${FM_HOME:?FM_HOME is required}
@@ -42,6 +46,62 @@ $(fm_config_inherit_items)
 EOF
   return 1
 }
+
+# Read the committed record under its item lock. Both the read-only high-water
+# query and the write path use this validation, so corrupt state cannot reset
+# the recovery floor. Variables belong to the calling function's local scope.
+read_generation_record() {
+  existing_generation=0
+  if [ -e "$GENERATION_FILE" ] || [ -L "$GENERATION_FILE" ]; then
+    [ -f "$GENERATION_FILE" ] && [ ! -L "$GENERATION_FILE" ] \
+      && [ -r "$GENERATION_FILE" ] || die "inheritance generation record is unsafe or unreadable"
+    {
+      IFS= read -r existing_generation \
+        && IFS= read -r existing_bytes \
+        && IFS= read -r existing_hash \
+        && IFS= read -r existing_command \
+        && { ! IFS= read -r extra && [ -z "$extra" ]; }
+    } < "$GENERATION_FILE" || die "inheritance generation record is malformed"
+    case "$existing_generation" in ''|*[!0-9]*) die "inheritance generation record is malformed" ;; esac
+    [ "${#existing_generation}" -le 18 ] && [ "$existing_generation" -ge 1 ] \
+      || die "inheritance generation record is malformed"
+    case "$existing_bytes" in ''|*[!0-9]*) die "inheritance generation record is malformed" ;; esac
+    case "$existing_hash" in ''|*[!A-Fa-f0-9]*) die "inheritance generation record is malformed" ;; esac
+    [ "${#existing_hash}" -eq 64 ] || die "inheritance generation record is malformed"
+    case "$existing_command" in put|absent) ;; *) die "inheritance generation record is malformed" ;; esac
+  fi
+}
+
+generation_max() {
+  local home parent rel value maximum=0
+  local existing_generation existing_bytes existing_hash existing_command extra
+  home=$(CDPATH='' cd -- "$FM_HOME" 2>/dev/null && pwd -P) || die "FM_HOME is unavailable"
+  while IFS= read -r rel; do
+    parent="$home/${rel%/*}"
+    [ ! -L "$parent" ] || die "inherited destination parent is a symlink"
+    if [ ! -d "$parent" ]; then
+      [ ! -e "$parent" ] || die "inherited destination parent is not a directory"
+      continue
+    fi
+    value=$(
+      LOCK="$parent/.fm-inherit-${rel##*/}.lock"
+      GENERATION_FILE="$parent/.fm-inherit-${rel##*/}.generation"
+      fm_lock_acquire_wait "$LOCK" || die "cannot lock inherited destination"
+      trap 'fm_lock_release "$LOCK" || true' EXIT
+      read_generation_record
+      printf '%s\n' "$existing_generation"
+    ) || return 1
+    [ "$value" -le "$maximum" ] || maximum=$value
+  done <<EOF
+$(fm_config_inherit_items)
+EOF
+  printf '%s\n' "$maximum"
+}
+
+if [ "$#" -eq 1 ] && [ "$1" = generation ]; then
+  generation_max
+  exit $?
+fi
 
 [ "$#" -eq 5 ] || usage
 COMMAND=$1
@@ -78,6 +138,9 @@ GENERATION_FILE="$PARENT_REAL/.fm-inherit-$BASE.generation"
 fm_lock_acquire_wait "$LOCK" || die "cannot lock inherited destination"
 TMP=
 GENERATION_TMP=
+# Digest this receiver last published to DEST, captured before commit_generation
+# overwrites the record. Empty when no put generation has been committed here.
+LAST_PUBLISHED_HASH=
 cleanup() {
   [ -z "$TMP" ] || rm -f -- "$TMP"
   [ -z "$GENERATION_TMP" ] || rm -f -- "$GENERATION_TMP"
@@ -86,22 +149,10 @@ cleanup() {
 trap cleanup EXIT
 
 commit_generation() {
-  local existing_generation existing_bytes existing_hash existing_command
+  local existing_generation existing_bytes existing_hash existing_command extra
+  read_generation_record
   if [ -e "$GENERATION_FILE" ] || [ -L "$GENERATION_FILE" ]; then
-    [ -f "$GENERATION_FILE" ] && [ ! -L "$GENERATION_FILE" ] || die "inheritance generation record is unsafe"
-    {
-      IFS= read -r existing_generation \
-        && IFS= read -r existing_bytes \
-        && IFS= read -r existing_hash \
-        && IFS= read -r existing_command \
-        && ! IFS= read -r
-    } < "$GENERATION_FILE" || die "inheritance generation record is malformed"
-    case "$existing_generation" in ''|*[!0-9]*) die "inheritance generation record is malformed" ;; esac
-    [ "${#existing_generation}" -le 18 ] || die "inheritance generation record is malformed"
-    case "$existing_bytes" in ''|*[!0-9]*) die "inheritance generation record is malformed" ;; esac
-    case "$existing_hash" in ''|*[!A-Fa-f0-9]*) die "inheritance generation record is malformed" ;; esac
-    [ "${#existing_hash}" -eq 64 ] || die "inheritance generation record is malformed"
-    case "$existing_command" in put|absent) ;; *) die "inheritance generation record is malformed" ;; esac
+    [ "$existing_command" != put ] || LAST_PUBLISHED_HASH=$(printf '%s' "$existing_hash" | tr 'A-F' 'a-f')
     if [ "$existing_generation" -gt "$GENERATION" ]; then
       die "inheritance write generation is superseded"
     fi
@@ -122,19 +173,27 @@ commit_generation() {
   GENERATION_TMP=
 }
 
+# True when the destination still holds the bytes this receiver last published,
+# so replacing it is ordinary convergence rather than destination drift.
+dest_matches_last_published() {
+  local actual
+  [ -n "$LAST_PUBLISHED_HASH" ] && [ -f "$DEST" ] || return 1
+  actual=$(sha256_file "$DEST") || return 1
+  [ "$actual" = "$LAST_PUBLISHED_HASH" ]
+}
+
 quarantine_shared() {
   local reason=$1 quarantine stamp base n=0
-  fm_config_inherit_item_is_shared_data "$REL" || return 0
-  [ -f "$DEST" ] || return 0
+  [ "$REL" = data/captain-shared.md ] && [ -f "$DEST" ] || return 0
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  base="$HOME_REAL/$REL.remote-quarantine-$stamp-$$"
+  base="$HOME_REAL/data/captain-shared.md.remote-quarantine-$stamp-$$"
   quarantine=$base
   while [ -e "$quarantine" ] || [ -L "$quarantine" ]; do
     n=$((n + 1))
     quarantine="$base.$n"
   done
-  cp -p -- "$DEST" "$quarantine" || die "cannot quarantine divergent $REL"
-  chmod 600 "$quarantine" || die "cannot secure the $REL quarantine"
+  cp -p -- "$DEST" "$quarantine" || die "cannot quarantine divergent shared captain preferences"
+  chmod 600 "$quarantine" || die "cannot secure shared-preference quarantine"
   printf 'quarantined: %s (%s)\n' "${quarantine#"$HOME_REAL/"}" "$reason" >&2
 }
 
@@ -149,15 +208,15 @@ case "$COMMAND" in
     [ "$ACTUAL_HASH" = "$EXPECTED_HASH" ] || die "inherited material digest does not match its commitment"
     commit_generation
     if [ -f "$DEST" ] && cmp -s "$TMP" "$DEST"; then
-      if fm_config_inherit_item_is_shared_data "$REL"; then chmod 444 "$DEST"; fi
+      [ "$REL" != data/captain-shared.md ] || chmod 444 "$DEST"
       printf 'unchanged: %s\n' "$REL"
       exit 0
     fi
-    quarantine_shared replaced
+    dest_matches_last_published || quarantine_shared replaced
     chmod 600 "$TMP" || die "cannot secure inherited material"
     mv -f -- "$TMP" "$DEST" || die "cannot publish inherited material"
     TMP=
-    if fm_config_inherit_item_is_shared_data "$REL"; then chmod 444 "$DEST"; fi
+    [ "$REL" != data/captain-shared.md ] || chmod 444 "$DEST"
     printf 'pushed: %s\n' "$REL"
     ;;
   absent)

@@ -1,11 +1,7 @@
 ---
 name: stuck-crewmate-recovery
 description: >-
-  Agent-only playbook for stuck or missing ordinary Firstmate direct reports.
-  Use when the session-start digest reports an ordinary direct report's endpoint dead or its metadata has no window, or after a stale wake, looping pane, repeated confusion, an answered-by-brief question, an unresponsive crewmate, or a failed steer.
-  Also use on the inverse case: a live crewmate reporting the no-mistakes pipeline dead, unreachable, or timed out.
-  Also use before recording, reading, or retiring a deliberate stop on an open task (a stood-down endpoint).
-  Reconciles recorded work before escalating from targeted inspection through safe relaunch or failure.
+  Load when the session-start digest reports an ordinary direct report's endpoint dead or its metadata has no window, after a stale wake, looping pane, repeated confusion, an answered-by-brief question, an unresponsive crewmate, or a failed steer, after observing a defeated Claude or Codex bypass, and when a live crewmate reports its no-mistakes pipeline dead, unreachable, or timed out.
 user-invocable: false
 metadata:
   internal: true
@@ -14,11 +10,23 @@ metadata:
 # stuck-crewmate-recovery
 
 Use this playbook when the session-start digest reports an ordinary direct report's endpoint dead or its metadata has no window, or when a direct report is stale, looping, repeatedly confused, asking a question its brief already answers, unresponsive, or when a steer failed to land.
+A stale or dead-endpoint report for a worker whose pull request has already landed is not a recovery case: the work is finished, so close the task through ordinary teardown (`AGENTS.md` section 7 for firstmate, the landed-work rule in `bin/fm-branch-prompt.sh` for the supervision branch) instead of this playbook, never with `--force`.
+
+A lane parked on review (`bin/fm-crew-state.sh` reads `source: review-park`) stopped its agent on purpose and is not a recovery case; relaunch it only through `bin/fm-park.sh resume`.
+
+Follow the crew-hosted Lavish board contract in [`docs/configuration.md`](../../../docs/configuration.md#crew-hosted-lavish-review-boards) when recovering a worker that hosts a board.
 
 Interrupt, stop, and relaunch a worker through `bin/fm-control.sh <task-id> interrupt|exit|relaunch`, which resolves the recorded runtime itself, verifies each action, and never tears down or discards anything ([`docs/agent-control.md`](../../../docs/agent-control.md)).
 That plane covers workers running in this home; a remotely placed secondmate is refused by name and reconciled through `secondmate-provisioning` instead.
 Load `harness-adapters` before a resume command or a harness-specific skill invocation, and whenever the adapter's own quirks matter.
 The target window's harness is recorded as `harness=` in `state/<id>.meta`.
+
+## Managed approval failover
+
+After observing a Codex command-approval prompt under bypass or a Claude policy refusal of a bypass session, ask the captain for explicit approval to change the owning home's worker permission posture and relaunch the worker.
+Only after that explicit word, load `harness-adapters` and use `FM_HOME=<owning-home> bin/fm-approval-failover.sh apply <id>`; its header owns persistent configuration and guarded recovery, with no automatic detection.
+Report the saved model-reviewed remedy and actual recovery result, preserving explicit settings and work rather than changing vendor policy or answering approval or hook-trust prompts.
+A `backend=t3code` worker already runs at T3's `full-access` runtime mode, so the command refuses it before changing anything; approve its pending request in T3 Code itself ([T3 pending-request procedure](../../../docs/t3code-backend.md#push-events-and-polling-fallback)) or move the work to another backend.
 
 ## Session-start reconciliation for a dead ordinary direct report
 
@@ -33,45 +41,19 @@ Read the targeted current state with `bin/fm-crew-state.sh <id>` before deciding
 A no-mistakes run matched to the crew's branch and current code remains authoritative when the endpoint is dead: handle a terminal or parked run through the normal lifecycle, and keep supervising an active run instead of creating a duplicate worker.
 
 When no authoritative run accounts for the task, inspect only its recorded backend and worktree inventory.
-Use `treehouse status` for treehouse-backed tmux, herdr, zellij, or cmux tasks, and use the recorded `orca_worktree_id=` and `terminal=` for Orca tasks.
+Use `treehouse status` for treehouse-backed tmux, herdr, zellij, cmux, Paseo, Rex, t3code, tern, or hc tasks, and use the recorded `orca_worktree_id=` and `terminal=` for Orca tasks.
 Do not sweep another home's endpoints or infer ownership from a matching window label.
 
 Before relaunch, prove that no live agent still owns the recorded task and that the existing worktree remains available.
 Preserve its uncommitted changes and commits, keep the same task identity, and resume or relaunch the recorded harness in that existing worktree with the same brief plus a concise progress note.
+A HERDR endpoint that is not merely idle but destroyed - a pane or workspace removed in Herdr churn - is recovered by that same relaunch, which creates one fresh endpoint in the existing worktree and rebinds the task's record to it; nothing special is needed, and the worktree is untouched ([`docs/agent-control.md`](../../../docs/agent-control.md) "Reclaiming a task whose endpoint is gone").
+That relaunch proves the endpoint is destroyed before it rebinds, so a Herdr server that was merely stopped is adopted back rather than duplicated.
+On tmux there is no reclaim: a task record carries no socket identity for its endpoint, so a `missing` window cannot be told apart from one on a tmux server this seat cannot address, and both `exit` and `relaunch` refuse.
+On T3 Code there is no replacement relaunch: the thread keeps its conversation, so a turn or provider change continues the same agent; preserve the task record and worktree and follow [`docs/t3code-backend.md`](../../../docs/t3code-backend.md#restart-and-liveness-behavior) instead of trying to respawn it.
+Do not work around these refusals by respawning; preserve the recorded task and follow the backend's recovery contract.
+That reclaim is the owning home's operation only, and a secondmate is the one exception: recover it through `bin/fm-spawn.sh <id> --secondmate` as above.
 Do not use a fresh generic spawn while the recorded worktree is unaccounted for, because allocating another worktree can split one task across two copies.
 If the worktree or ownership cannot be reconciled safely, leave all state intact and report the task failed or blocked with the conflicting evidence.
-
-## A task stopped on purpose while its work is still open
-
-Sometimes an absent agent is not a failure to recover from.
-The captain stops a worker, or firstmate stops one on the captain's word, and the task stays genuinely open: the work is pushed but not landed, or it is waiting on a decision that has not come.
-Recover nothing here, and do not reach for teardown to quieten it - teardown moves the item to Done, and recording a completion that did not happen to silence an alarm trades a small annoyance for a false record.
-Record the intent instead:
-
-```
-bin/fm-stand-down.sh <task-id> --reason "<why it was stopped>"
-```
-
-The digest then reports that endpoint as stood down with the reason rather than as dead, so it stops arriving as a recovery trigger every session, `bin/fm-crew-state.sh <id>` reports it as paused from the stood-down source, and its idle pane is rechecked on the long cadence instead of climbing the wedge ladder.
-That holds for the stop above even though the window itself usually survives it: `exit` returns once the AGENT is gone, and on tmux the pane's shell outlives it, so the readers gate on the agent being provably gone rather than on the endpoint disappearing.
-
-Be clear with yourself about what you have and have not just done:
-
-- You have recorded NO completion. There is no backlog transition at all; the item stays in flight because the work is still open.
-- You have landed, discarded, and unblocked nothing. The branch is untouched, unlanded work is still unlanded, and this task still has to be finished or landed like any other open item.
-- You have not spoken for the worker about its work. Firstmate appends exactly one `stood-down:` line to its status log, and `--release` appends one line retiring it; neither claims progress or completion, and everything the worker itself wrote stays beneath them. That declaration is not decoration - it is what every supervisor reconciles a paused pane against, and a supervisor refuses a record its log is not declaring, so without it the stop quietens nothing and the task keeps alarming.
-- This is not a cleanup shortcut. If the work is landed, tear the task down; if it is not, all this changes is how the missing agent is reported.
-
-And never reach for it to quieten a task that is actually stuck.
-The command refuses while the agent reads alive, so a wedged-but-running worker cannot be silenced this way - stop it first with `bin/fm-control.sh <task-id> exit`, and only then, and only if the stop was deliberate, record why.
-That refusal needs a backend that can prove whether an agent is alive, which today means tmux and herdr; on any other backend recording is refused outright rather than written with a guard that silently never ran, so such a task stays on the ordinary recovery path.
-No tool can read intent: a crash and a deliberate stop leave the same dead agent, so the reason you write IS the claim that this stop was on purpose.
-A worker that actually died is a failure to recover or report, not a stand-down.
-
-Recording is also refused for a task whose metadata records no endpoint at all, since there is nothing there to ask and no reader could honor the result; reconcile that task's ownership through this playbook's session-start procedure above first.
-Retire the stand-down when the work resumes or lands - `bin/fm-stand-down.sh <task-id> --release`, which retires both halves, and which `bin/fm-control.sh <task-id> relaunch` does for you; retiring works on every backend.
-To read a record back, the record is a plain file at `state/<task-id>.stood-down` carrying its epoch and reason, which is where to look when the endpoint is unreachable and `bin/fm-crew-state.sh <id>` can only report `unknown`.
-A stood-down task is still yours to finish: revisit it whenever the decision it waits on arrives, exactly as you would any other open item.
 
 ## A live crewmate claiming the pipeline is dead
 
@@ -83,7 +65,6 @@ Read the two authoritative sources yourself before believing the claim:
 
 1. `no-mistakes daemon status` for the socket.
 2. `no-mistakes axi status --run <id>` for the run, or `bin/fm-crew-state.sh <id>`, which already folds this contradiction in and reports a non-socket daemon-or-timeout `blocked:` line over a running or fixing run with fresh activity as superseded because the run is alive.
-   A `quiet` ci step in the raw status is not a stall by itself, because the CI monitor logs only when what it sees changes; prefer `fm-crew-state`, whose detail names the checks it still waits on or that the monitor is behind.
 
 A refused connection or missing socket from `daemon status` is positive daemon-down evidence and must be escalated even if the persisted run record still says running or fixing; that record can be stale after the daemon exits.
 Otherwise, if the run is still running or fixing with recent activity, the claim is wrong: steer the crewmate to reattach with `no-mistakes axi run` from its own worktree, which is safe and idempotent while the run still matches its `HEAD`, and tell it a timeout is not daemon death.
@@ -98,9 +79,12 @@ Only positive socket refusal or absence is a daemon-down finding; escalate that 
 Escalate in order:
 
 1. Peek the pane, and check the task's steering inbox (`state/<id>.inbox/`) for unhandled `*.msg` records - a stale wake naming an unread firstmate instruction means the worker never acknowledged a durable steer, and the record itself shows exactly what was intended.
-2. If the crewmate is waiting on a question its brief already answers, answer in one line via `FM_HOME=<this-firstmate-home> bin/fm-send.sh` from an active firstmate session unless `FM_HOME` is already set to the active firstmate home.
+   A worker whose current state is a declared `paused:` wait has only said what it is waiting for, so verify the condition it names - its own background job's terminal record or process, for example - and when that condition has already cleared, steer the worker to read the result and resume instead of reporting the wait as healthy.
+2. If the crewmate is waiting on a question its brief already answers, follow the [T3 pending-request procedure](../../../docs/t3code-backend.md#push-events-and-polling-fallback) for a T3 runtime request.
+   On pane backends, answer in one line via `FM_HOME=<this-firstmate-home> bin/fm-send.sh` from an active firstmate session unless `FM_HOME` is already set to the active firstmate home.
 3. If the crewmate is confused or looping, interrupt with `FM_HOME=<this-firstmate-home> bin/fm-control.sh <task-id> interrupt`, then redirect with one corrective line through `fm-send`.
-4. If the crewmate is genuinely wedged after redirection, relaunch it with `FM_HOME=<this-firstmate-home> bin/fm-control.sh <task-id> relaunch --note '<progress so far>'`, which stops the agent, carries the brief plus that note into a replacement in the same local copy, and restores the prior record if the replacement cannot start.
+4. If the crewmate is genuinely wedged after redirection and its backend supports a replacement, relaunch it with `FM_HOME=<this-firstmate-home> bin/fm-control.sh <task-id> relaunch --note '<progress so far>'`, which stops the agent, carries the brief plus that note into a replacement in the same local copy, and restores the prior record if the replacement cannot start.
+   On T3 Code, do not relaunch; preserve the task and report the stuck thread with its current server status for operator action.
    Pass `--harness`, `--model`, or `--effort` on that same command when the worker should come back on a different runtime.
    Genuine wedging means looping, unresponsive, repeating the same obstacle, or truly dead.
    A low context reading is not wedging; modern harnesses auto-compact and keep going.

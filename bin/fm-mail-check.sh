@@ -38,10 +38,14 @@
 # The poll must finish inside the watcher's per-check bound
 # (FM_CHECK_TIMEOUT, default 30, read from this check's own environment
 # because the watcher runs it as a direct child). The internal budget
-# FM_MAIL_CHECK_BUDGET (default 15, valid 5..25) is cut down to whatever fits
-# inside that bound before the poll starts. A poll that does not finish is a
-# real condition, so the budget is enforced rather than assumed: a timed-out
-# poll reports one line naming the budget instead of leaving the check silent.
+# FM_MAIL_CHECK_BUDGET (default 15, valid 5..25) is read from the environment,
+# else from <FM_HOME>/.env because the watcher shim does not load the .env, and
+# is cut down to whatever fits inside that bound before the poll starts. A poll
+# that does not finish is a real condition, so the budget is enforced rather
+# than assumed: a timed-out poll reports one line naming the budget instead of
+# leaving the check silent. A budget that is not a whole 5..25 cannot stop the
+# poll either: the default is used and the rejected value joins this check's one
+# line, so a mistyped budget is a wake rather than a mail plane that went quiet.
 set -u
 export LC_ALL=C
 
@@ -65,6 +69,8 @@ MAX_LINE=240
 . "$SCRIPT_DIR/fm-line-cap-lib.sh"
 # shellcheck source=bin/fm-check-lib.sh
 . "$SCRIPT_DIR/fm-check-lib.sh"
+# shellcheck source=bin/fm-env-lib.sh
+. "$SCRIPT_DIR/fm-env-lib.sh"
 
 usage() {
   cat <<'EOF'
@@ -75,7 +81,9 @@ Usage:
   fm-mail-check.sh --help    print this help
 
 Mail configuration (FM_MAIL_USER, FM_MAIL_PASS, FM_IMAP_HOST, FM_SMTP_HOST,
-FM_IMAP_PORT, FM_SMTP_PORT) is read from <FM_HOME>/.env by fm-mail.sh.
+FM_IMAP_PORT, FM_SMTP_PORT) is read from <FM_HOME>/.env by fm-mail.sh, while
+FM_MAIL_CHECK_BUDGET comes from the environment, else <FM_HOME>/.env, read by
+fm-mail-check.sh itself.
 See docs/configuration.md "Mail plane" for the schema.
 EOF
 }
@@ -98,17 +106,29 @@ case "$CHECK_TIMEOUT" in
   ''|*[!0-9]*|0) CHECK_TIMEOUT=30 ;;
 esac
 
-BUDGET_SECS=${FM_MAIL_CHECK_BUDGET:-15}
+# The watcher runs this check through state/mail.check.sh without the home's
+# .env, so the budget is filled from $FM_HOME/.env when the environment does not
+# set it (env wins, the same fmx_env_get convention fm-mail.sh uses).
+BUDGET_RAW=${FM_MAIL_CHECK_BUDGET:-}
+[ -n "$BUDGET_RAW" ] || BUDGET_RAW=$(fmx_env_get FM_MAIL_CHECK_BUDGET "$FM_HOME/.env")
+BUDGET_SECS=${BUDGET_RAW:-15}
+# A padded spelling is the number it names, so leading zeros go before the
+# value is judged by it.
 case "$BUDGET_SECS" in
-  ''|*[!0-9]*|0)
-    printf 'fm-mail-check: FM_MAIL_CHECK_BUDGET must be a whole number from 5 to 25\n' >&2
-    exit 2
-    ;;
+  0?*) BUDGET_SECS=${BUDGET_SECS#"${BUDGET_SECS%%[!0]*}"} ;;
 esac
-if [ "$BUDGET_SECS" -lt 5 ] || [ "$BUDGET_SECS" -gt 25 ]; then
-  printf 'fm-mail-check: FM_MAIL_CHECK_BUDGET must be a whole number from 5 to 25\n' >&2
-  exit 2
-fi
+# Fall back rather than refuse. A refusal exits before the poll with a stderr
+# diagnostic the watcher discards, so one mistyped value would stop received
+# mail from ever surfacing again, and would also refuse `arm` and `disarm` on
+# that home. The rejected value is carried into the check's own line instead.
+# Three or more digits cannot be a valid budget, so the arithmetic comparisons
+# below never see a number too large for them.
+BUDGET_BAD=
+case "$BUDGET_SECS" in
+  ''|*[!0-9]*|0|???*) BUDGET_BAD=1 ;;
+  *) if [ "$BUDGET_SECS" -lt 5 ] || [ "$BUDGET_SECS" -gt 25 ]; then BUDGET_BAD=1; fi ;;
+esac
+[ -z "$BUDGET_BAD" ] || BUDGET_SECS=15
 
 # fm_run_timed counts a whole second before it alarms, so the budget has to fit
 # inside the watcher's own bound with the alarm and kill margins left over.
@@ -118,6 +138,13 @@ if [ "$BUDGET_SECS" -gt "$BUDGET_MAX" ]; then
   BUDGET_SECS=$BUDGET_MAX
 fi
 
+BUDGET_NOTE=
+# The rejected value is quoted into the check's ONE line, so its own line
+# breaks are folded to spaces first: a multi-line report would be stored whole
+# but read back only to its first line, and the value would then re-wake the
+# agent on every later poll instead of once.
+[ -z "$BUDGET_BAD" ] || BUDGET_NOTE="FM_MAIL_CHECK_BUDGET=${BUDGET_RAW//[$'\n'$'\r']/ } is not a whole number from 5 to 25; polling on the ${BUDGET_SECS}s budget"
+
 # One poll summary, built only from the poll's own combined output. The
 # poll's own "fm-mail: ..." diagnostics name the missing setup value, the
 # missing python3, or the failure precisely, so they are preferred to a raw
@@ -126,9 +153,11 @@ fi
 # dropped, and an empty failure gets a truth-stating fallback.
 poll_summary() {
   local rc=$1 out=$2 line
-  line=$(printf '%s\n' "$out" | sed -n '/^fm-mail: woke for /d; s/^fm-mail: //p' | head -n 1)
+  # First-line selectors must still drain the stream: head/quiet grep can
+  # close a large poll's pipe early and add a Broken pipe diagnostic.
+  line=$(printf '%s\n' "$out" | sed -n '/^fm-mail: woke for /d; s/^fm-mail: //p' | sed -n '1p')
   if [ -z "$line" ]; then
-    line=$(printf '%s\n' "$out" | sed -n '/^fm-mail: woke for /d; /^$/d; p' | head -n 1)
+    line=$(printf '%s\n' "$out" | sed -n '/^fm-mail: woke for /d; /^$/d; p' | sed -n '1p')
   fi
   if [ -z "$line" ]; then
     line="poll failed (rc=$rc)"
@@ -174,8 +203,8 @@ record_write() {
 poll_has_publication_evidence() {
   local rc=${1:-0} out=$2 woken_before=$3
   [ "$rc" -eq 124 ] && return 0
-  if [ -n "$out" ] && printf '%s\n' "$out" | grep -qE \
-    '^fm-mail: woke for |the wake stays queued|could not clear retry for recovered'
+  if [ -n "$out" ] && printf '%s\n' "$out" | grep -E \
+    '^fm-mail: woke for |the wake stays queued|could not clear retry for recovered' >/dev/null
   then
     return 0
   fi
@@ -210,7 +239,7 @@ action_check() {
       line="poll did not finish within the ${BUDGET_SECS}s budget"
     elif [ "${rc:-0}" -ne 0 ]; then
       line=$(poll_summary "$rc" "$out")
-    elif printf '%s\n' "$out" | grep -q '^fm-mail: woke for '; then
+    elif printf '%s\n' "$out" | grep '^fm-mail: woke for ' >/dev/null; then
       # A successful poll can still surface new mail: the poll itself already
       # appended the durable mail wake rows, but the watcher only calls wake()
       # when THIS check's output is non-empty. Emit one line naming a surfaced
@@ -219,6 +248,16 @@ action_check() {
       line=$(printf '%s\n' "$out" | grep '^fm-mail: woke for ' | tail -n 1 | sed 's/^fm-mail: /new mail: /')
     else
       line=
+    fi
+  fi
+  # A rejected budget is a real condition of this poll, so it travels on the
+  # same line the record dedupes rather than on the stderr the watcher drops.
+  # It trails the poll's own finding, which the line cap must never cut for it.
+  if [ -n "$BUDGET_NOTE" ]; then
+    if [ -n "$line" ]; then
+      line="$line; $BUDGET_NOTE"
+    else
+      line=$BUDGET_NOTE
     fi
   fi
   record_read

@@ -3,10 +3,11 @@
 #
 # A read-only terminal renderer. It does not parse fleet state files itself: it
 # renders bin/fm-fleet-snapshot.sh --json (the canonical fleet state, including
-# each task's current state from bin/fm-crew-state.sh, its stand-down record,
-# recorded PR, and the backlog's captain holds), and adds only what that
-# snapshot does not carry: the resident memory and CPU of every live worker's
-# process tree and the machine's free memory and load. It takes no lock, drains
+# each task's current state from bin/fm-crew-state.sh, recorded PR, and the
+# backlog's captain holds), and adds only what that snapshot does not carry:
+# the resident memory and CPU of every live worker's process tree, the park
+# record bin/fm-control.sh exit leaves at state/<id>.control-parked, and the
+# machine's free memory and load. It takes no lock, drains
 # nothing, writes nothing under the home, and makes no network call of its own;
 # the snapshot it renders is bounded and its only side effect is the snapshot's
 # own observational remote-summary cache refresh.
@@ -33,6 +34,16 @@
 #      has run, its recorded model, and the summed resident memory (RSS) and CPU
 #      of its whole process tree, then a total and the machine's memory and load;
 #   5. parked work (stopped on purpose) and recently finished work.
+#
+# Parked on purpose: open work whose agent is gone - no endpoint, or an
+# endpoint whose agent reads dead - is reported as parked rather than as a
+# worker that stopped responding, because a deliberate stop and an agent that
+# simply exited leave the same shape and neither one is recoverable by waiting.
+# A park record names when that stop was made; without one the work is still
+# reported as parked, with no date. Neither record carries a reason, so the
+# parked list shows one only when the worker's own last status line is what the
+# reader read it from. Work the reader calls failed, blocked, or finished keeps
+# that verdict, which outranks the quiet.
 #
 # Status words and colours (the words carry the meaning without colour):
 #   BLOCKED  red     failed, stuck, or a worker that stopped responding
@@ -89,6 +100,7 @@ FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 export FM_HOME
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
+STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 
 usage() {
   cat <<'EOF'
@@ -190,9 +202,23 @@ while IFS=$'\t' read -r id backend target; do
 done < <(printf '%s' "$SNAPSHOT" | jq -r '
   .tasks[]
   | select(.remote == null and .endpoint.exists == true and .endpoint.agent_alive != "dead"
-           and .current_state.source != "stood-down"
            and (.endpoint.target // "") != "")
   | [.id, .backend, .endpoint.target] | @tsv')
+
+# Park records: `bin/fm-control.sh exit` leaves state/<id>.control-parked, which
+# dates a deliberate stop. It is read only to name that date; an agent that is
+# gone with no record is still reported as parked.
+PARKS_JSON=$(
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    [ -f "$STATE/$id.control-parked" ] || continue
+    at=$(sed -n 's/.*parked_at=\([0-9][0-9]*\).*/\1/p' "$STATE/$id.control-parked" | head -n 1)
+    printf '%s\t%s\n' "$id" "$at"
+  done < <(printf '%s' "$SNAPSHOT" | jq -r '.tasks[] | select(.remote == null) | .id') \
+  | jq -R -s '[splits("\n") | select(length > 0) | split("\t")
+               | {key: .[0], value: (if (.[1] // "") == "" then null else (.[1] | tonumber) end)}]
+              | from_entries'
+)
 
 PS_BIN=${FM_SITREP_PS_BIN:-ps}
 PS_TABLE=$(LC_ALL=C "$PS_BIN" -axo pid=,ppid=,rss=,pcpu= 2>/dev/null) || PS_TABLE=""
@@ -270,6 +296,7 @@ case "$CORES" in ''|*[!0-9]*|0) CORES="" ;; esac
 MODEL=$(printf '%s' "$SNAPSHOT" | jq \
   --argjson registered "$REGISTERED" \
   --argjson trees "$TREES_JSON" \
+  --argjson parks "$PARKS_JSON" \
   --argjson mates "$MATE_MODELS" \
   --argjson now "$NOW_EPOCH" \
   --argjson finished_n 5 \
@@ -310,15 +337,19 @@ MODEL=$(printf '%s' "$SNAPSHOT" | jq \
       elif $st == "failed" then "failed"
       elif $st == "paused" then "waiting on an outside delay"
       else "state could not be read" end;
-  def stood_down_reason($t):
-    ($t.current_state.detail // "")
-    | (capture("^stopped by intent since (?<since>[0-9]{4}-[0-9]{2}-[0-9]{2}( [0-9:]+Z)?): (?<reason>.*)$") // {since: null, reason: .});
+  # An agent is gone when its endpoint is absent, or present with the agent
+  # read dead: the shape bin/fm-control.sh exit leaves, and the shape an agent
+  # that exited on its own leaves too.
+  def agent_gone($t):
+    $t != null and $t.remote == null
+    and ($t.endpoint.exists == false or (($t.endpoint.agent_alive // "") == "dead"));
   def item($r; $t; $orphan):
-    ($t != null and $t.current_state.source == "stood-down") as $stood
-    | ($t != null and $t.remote == null and $t.endpoint.exists == true and ($stood | not)) as $live
+    agent_gone($t) as $gone
+    | ($t.current_state.state // null) as $st
+    | ($gone and $st != "done") as $stood
+    | ($t != null and $t.remote == null and $t.endpoint.exists == true and ($gone | not)) as $live
     | (($r.hold_kind // null) == "captain") as $held
     | ($r.hold_bucket // null) as $bucket
-    | ($t.current_state.state // null) as $st
     | (if $t == null then null else $t.pr.url end) as $pr
     | project_of($t; $r) as $proj
     | (if $orphan and ($r.state // "") == "in_flight" then
@@ -326,8 +357,6 @@ MODEL=$(printf '%s' "$SNAPSHOT" | jq \
        elif $t != null and $st == "failed" then {tone: "red", phrase: "failed"}
        elif $t != null and ($st == "blocked" or $t.hints.blocked_event == true) then
          {tone: "red", phrase: "stuck and asking for help"}
-       elif $t != null and ($stood | not) and $t.remote == null and $t.endpoint.exists == false and $st != "done" then
-         {tone: "red", phrase: "worker stopped responding"}
        elif $t != null and ($stood | not) and $st == "unknown" and $t.remote == null then
          {tone: "red", phrase: "worker state could not be read"}
        elif $held and ($bucket == "live" or $bucket == "aged") then
@@ -419,8 +448,7 @@ MODEL=$(printf '%s' "$SNAPSHOT" | jq \
                  end)} ]
      | sort_by((.tone | rank), (.name | lc))) as $projects
   | ([ $items[] | select(.held) ] | sort_by(.hold_epoch // 9e18)) as $decisions
-  | ([ $tasks[] | select(.remote == null and .endpoint.exists == true and .endpoint.agent_alive != "dead"
-                         and .current_state.source != "stood-down") | . as $t
+  | ([ $tasks[] | select(.remote == null and .endpoint.exists == true and .endpoint.agent_alive != "dead") | . as $t
        | ($trees[$t.id] // null) as $tree
        | ([$pairs[] | select(.t != null and .t.id == $t.id) | .r] | first) as $r
        | {id: $t.id, mate: null,
@@ -450,16 +478,19 @@ MODEL=$(printf '%s' "$SNAPSHOT" | jq \
      else "green" end) as $load_tone
   | ([ $items[] | select(.parked and .mate == null) | . as $i
        | ([$tasks[] | select(.id == $i.id)] | first) as $t
-       | stood_down_reason($t) as $why
-       | {id, mate, project, title, reason: ($why.reason | sub("^stopped on purpose(: |$)"; "")),
-          since: $why.since, held, pr_url} ]
+       | {id, mate, project, title,
+          reason: (if ($t.current_state.source // "") == "status-log"
+                   then ($t.current_state.detail // "") else "" end),
+          since: (if ($parks[$i.id] // null) == null then null
+                  else ($parks[$i.id] | todate | sub("T"; " ")) end),
+          held, pr_url} ]
      + [ $mates[] | .id as $mid | .model.parked[] | . + {id: ($mid + "/" + .id), mate: $mid} ]) as $parked
   | ([ (.secondmate_current.records // [])[] as $r
        | any($mates[]; .id == $r.id) as $merged
        | ($r.current.state // "unknown") as $st
        | any($tasks[]; .id == $r.id and .kind == "secondmate" and .remote == null
                        and (.endpoint.exists == false or .endpoint.agent_alive == "dead")
-                       and .current_state.source != "stood-down") as $stopped
+                       and ($parks[.id] // null) == null) as $stopped
        | {id: $r.id, remote: ($r.remote == true), host: ($r.host // null), home: ($r.home // null),
           merged: $merged, state: $st,
           tone: (if $stopped then "red" elif $merged then "dim" elif $st == "unknown" then "red" elif $st == "captain_decision" then "yellow"
