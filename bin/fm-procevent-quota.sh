@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Quota-exhaustion process-event adapter.
+# Quota process-event adapter: the falling edge (quota running out) and the
+# rising edge (a quota window refreshing).
 #
 # Usage:
-#   fm-procevent-quota.sh arm [--refresh] [--interval <secs>] [--threshold <percent>] [--window <id>] [--provider <provider>]
-#   fm-procevent-quota.sh poll [--refresh] [--interval <secs>] [--threshold <percent>] [--window <id>] [--provider <provider>] [--timeout <secs>]
+#   fm-procevent-quota.sh arm [--interval <secs>] [--threshold <percent>] [--provider <provider>]
+#   fm-procevent-quota.sh arm --refresh [--interval <secs>] [--provider <provider>] [--window <window-id>]
+#   fm-procevent-quota.sh poll [--interval <secs>] [--threshold <percent>] [--provider <provider>] [--timeout <secs>]
+#   fm-procevent-quota.sh poll --refresh [--interval <secs>] [--provider <provider>] [--window <window-id>] [--timeout <secs>]
 #   fm-procevent-quota.sh classify <result-file>
 #   fm-procevent-quota.sh terminal <result-file>
 #   fm-procevent-quota.sh source-id [--refresh] [--provider <provider>]
