@@ -153,8 +153,14 @@
 #   top-level shell into it, because a restart restores that shell's cwd.
 #   codex-app is not a known backend yet; docs/codex-app-backend.md owns that
 #   blocked backend contract. Default tmux spawns do not write backend= to meta;
-#   absent backend= means tmux. Orca, cmux, paseo, tern, and hc do not support
+#   absent backend= means tmux. Orca, cmux, paseo, and tern do not support
 #   --secondmate spawns.
+#   An hc crewmate, scout, or secondmate gets one terminal on the recorded hc
+#   session. A --secondmate launch starts it in the mate's own home and labels
+#   its Herdr.app space and tab from that home, so the mate and the workers
+#   that home launches share one space, while its firstmate.task/firstmate.home
+#   identity labels stay this home's (bin/backends/hc.sh owns the split).
+#   A mate's home is no leased worktree, so a mate's terminal is never kept.
 #   A rex crewmate or scout opens one tab in the Rex session the launching
 #   firstmate runs in when it runs directly inside Rex, otherwise in its home's
 #   own Rex session; a --secondmate launch opens its tab in that secondmate
@@ -5599,13 +5605,27 @@ EOF
   hc)
     HC_CWD=$PROJ_ABS
     HC_SES=$(fm_backend_hc_container_ensure) || exit 1
-    if [ "${FM_HC_KEEP_TASKS:-}" = 1 ]; then
+    # A --secondmate launch is the one spawn whose terminal belongs to a
+    # DIFFERENT home than the one recording it (PROJ_ABS, already validated
+    # above as the mate's home). Its identity labels stay this home's, because
+    # this home's records, steering, recovery, and teardown are what read them
+    # back; only its Herdr.app space and tab follow the mate's own home, so the
+    # mate and every worker that home launches group together
+    # (bin/backends/hc.sh's header owns the split). Terminal retention leases a
+    # Treehouse slot and a mate's home is no lease, so no lease is taken here;
+    # the adapter owns the matching refusal to keep a mate's terminal, which is
+    # what keeps HC_KEEP_LEASED and the record's hc_keep= line in step with the
+    # `--keep` flag the terminal actually got.
+    HC_PRESENTATION_HOME=
+    if [ "$KIND" = secondmate ]; then
+      HC_PRESENTATION_HOME=$PROJ_ABS
+    elif [ "${FM_HC_KEEP_TASKS:-}" = 1 ]; then
       spawn_lease_task_slot
       HC_KEEP_LEASED=1
       validate_spawn_worktree "treehouse get --lease" "$WT (leased to $ID)"
       HC_CWD=$WT
     fi
-    HC_TERMINAL=$(fm_backend_hc_create_task "$HC_SES" "$W" "$HC_CWD" "$PROJ_ABS") || exit 1
+    HC_TERMINAL=$(fm_backend_hc_create_task "$HC_SES" "$W" "$HC_CWD" "$PROJ_ABS" "$HC_PRESENTATION_HOME") || exit 1
     T="$HC_SES:$HC_TERMINAL"
     ;;
   orca)

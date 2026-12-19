@@ -35,6 +35,18 @@
 # Firstmate never names a space: an unnamed space is called after its first
 # terminal's live repo, which a per-project space makes the project's name.
 #
+# Identity labels and presentation labels answer to DIFFERENT homes, and a
+# --secondmate launch is the only spawn where the two differ. firstmate.task
+# and firstmate.home always name the home whose state holds the task record,
+# because that home is the one that later reads, steers, and closes the
+# terminal through these labels (bin/fm-secondmate-liveness-lib.sh kills a
+# dead mate's endpoint with no home shadowing at all, and teardown closes it
+# as the launching home). herdr.space and herdr.tab are presentation only -
+# nothing reads them back - so a mate takes its OWN home's space, which is the
+# space every worker that home later launches also takes. create_task's
+# optional <presentation-home> is that split: given, it chooses the space and
+# tab; identity stays this process's home either way.
+#
 # Measured limits on hc 0.1.13 and 0.1.14 (docs/hc-backend.md "Limits"):
 #   - `hc send` always presses Enter after pasting. There is no paste without
 #     submit, so hc cannot type without submitting. `hc send --wait` reports
@@ -190,6 +202,13 @@ fm_backend_hc_parse_target() {  # <target>
   FM_BACKEND_HC_ADDRESS=${target#*:}
 }
 
+# fm_backend_hc_home_space: the one space id a firstmate home takes when it
+# groups by home - every task of that home, plus the home's own secondmate
+# terminal when another home launched it.
+fm_backend_hc_home_space() {
+  printf 'fm-%s' "$(fm_backend_hometag)"
+}
+
 # fm_backend_hc_space: the herdr.space id for a new task of <project-dir>.
 # FM_HC_SPACE pins one id for every task. Otherwise config/hc-spaces picks:
 # absent, empty, or `home` gives fm-<hometag>; `project` gives
@@ -198,10 +217,23 @@ fm_backend_hc_parse_target() {  # <target>
 # exact directory name, so names that sanitize alike keep apart. `#` comments, blank lines, and
 # surrounding whitespace are ignored. Any other value, including more than one
 # value line, is refused, so a typo never silently regroups the window.
-fm_backend_hc_space() {  # [project-dir]
-  local project=${1:-} file mode dir name
+#
+# <presentation-home> is a --secondmate launch's own home (see the header). A
+# mate is its home's agent rather than one of its projects, so it takes that
+# home's home-mode space whatever that home's own config/hc-spaces says: with
+# the default `home` grouping the mate and every worker that home launches
+# share one space, and with `project` grouping the mate sits in the home space
+# with its per-project worker spaces beside it. An FM_HC_SPACE pin still wins,
+# because it pins one space for every task this spawn environment creates.
+fm_backend_hc_space() {  # [project-dir] [presentation-home]
+  local project=${1:-} phome=${2:-} file mode dir name
   if [ -n "${FM_HC_SPACE:-}" ]; then
     printf '%s' "$FM_HC_SPACE"
+    return 0
+  fi
+  if [ -n "$phome" ]; then
+    FM_HOME="$phome" FM_ROOT="$phome" FM_CONFIG_OVERRIDE="$phome/config" \
+      fm_backend_hc_home_space
     return 0
   fi
   file="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/hc-spaces"
@@ -211,7 +243,7 @@ fm_backend_hc_space() {  # [project-dir]
     [ -n "$mode" ] || mode=home
   fi
   case "$mode" in
-    home) printf 'fm-%s' "$(fm_backend_hometag)" ;;
+    home) fm_backend_hc_home_space ;;
     project)
       dir=$(basename -- "${project%/}" 2>/dev/null)
       case "$dir" in ''|.|..|/) echo "error: config/hc-spaces is 'project' but no project directory was given" >&2; return 1 ;; esac
@@ -222,7 +254,15 @@ fm_backend_hc_space() {  # [project-dir]
   esac
 }
 
-fm_backend_hc_scoped_label() {  # <window-label>
+# fm_backend_hc_scoped_label: the herdr.tab id for <window-label>. The tab
+# follows its space, so a --secondmate launch's <presentation-home> names the
+# mate's own home here too and its tab reads beside that home's workers.
+fm_backend_hc_scoped_label() {  # <window-label> [presentation-home]
+  local phome=${2:-}
+  if [ -n "$phome" ]; then
+    printf '%s-%s' "$(FM_HOME="$phome" FM_ROOT="$phome" fm_backend_hometag)" "$1"
+    return 0
+  fi
   printf '%s-%s' "$(fm_backend_hometag)" "$1"
 }
 
@@ -325,10 +365,16 @@ fm_backend_hc_windows_host() {
 # the program is the host's /usr/bin/bash (Git Bash under Git for Windows) as a
 # login shell; elsewhere hc's default shell runs. FM_HC_KEEP_TASKS=1 passes
 # --keep so a lost terminal program is replaced with a shell at the same address.
-fm_backend_hc_create_task() {  # <session> <window-label> <cwd> <project-dir>
-  local session=$1 label=$2 cwd=$3 project=$4 home scoped space dup out address bash_path
+# <presentation-home> is a --secondmate launch's own home: it moves the space
+# and tab to that home while the identity labels stay this home's (see the
+# header). Retention is tied to a leased Treehouse worktree and a mate's home
+# is no lease, so a presentation home also means no --keep, whatever
+# FM_HC_KEEP_TASKS says - this is the one owner of that refusal, and it is what
+# keeps the flag in step with the record's hc_keep= line.
+fm_backend_hc_create_task() {  # <session> <window-label> <cwd> <project-dir> [presentation-home]
+  local session=$1 label=$2 cwd=$3 project=$4 phome=${5:-} home scoped space dup out address bash_path
   local -a program=() keep=()
-  if [ "${FM_HC_KEEP_TASKS:-}" = 1 ]; then
+  if [ "${FM_HC_KEEP_TASKS:-}" = 1 ] && [ -z "$phome" ]; then
     keep=(--keep)
   fi
   if fm_backend_hc_windows_host; then
@@ -340,8 +386,8 @@ fm_backend_hc_create_task() {  # <session> <window-label> <cwd> <project-dir>
     program=("$bash_path" -l)
   fi
   home=$(fm_backend_hometag)
-  scoped=$(fm_backend_hc_scoped_label "$label")
-  space=$(fm_backend_hc_space "$project") || return 1
+  scoped=$(fm_backend_hc_scoped_label "$label" "$phome")
+  space=$(fm_backend_hc_space "$project" "$phome") || return 1
   dup=$(fm_backend_hc_cli "$session" ls --json --label "firstmate.task=$label" --label "firstmate.home=$home" 2>/dev/null) \
     || { echo "error: 'hc ls' failed for session '$session'; cannot create $label" >&2; return 1; }
   if [ -n "$(printf '%s' "$dup" | jq -r '.terminals[]?.address' 2>/dev/null)" ]; then

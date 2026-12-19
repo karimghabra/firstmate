@@ -3961,6 +3961,40 @@ bin/fm-teardown.sh e2e1
 
 Before the launch-line fix the same spawn could not type `+`, which every launch line carries.
 
+### Secondmate terminals
+
+Measured on 2026-12-18, Linux x86_64 (WSL2) with hc 0.1.23, by `bash tests/fm-backend-hc-smoke.test.sh` inside its own `fm-hclab-smoke-*` lab session.
+The case creates a terminal for a mate home marked `.fm-secondmate-home` holding `sm-smoke`, whose own `config/hc-spaces` says `project`, and reads the four labels back from the core with `hc get`:
+
+```text
+# secondmate labels (task, home, space, tab): fm-sm-smoke	firstmate-952612a2	fm-2ndmate-sm-smoke-76039894	2ndmate-sm-smoke-76039894-fm-sm-smoke
+ok - hc smoke: a secondmate terminal keeps this home's identity and takes the mate home's space and tab
+```
+
+So the core recorded `firstmate.home` as the launching home's tag, while `herdr.space` and `herdr.tab` took the mate home's tag, and the mate home's `project` grouping did not move the mate itself out of that home's one space ([`hc-backend.md`](../hc-backend.md#secondmate-terminals) owns the contract).
+The terminal's shell started in the mate's home, and `fm_backend_kill` closed it under the mate label.
+The lab's fleet tripwire confirmed the recorded real-core file metadata inventory unchanged afterward.
+
+The whole mate lifecycle then ran by hand on the same host and binary, in two `fm-hclab-smlab-*` and `fm-hclab-smrec-*` lab sessions, against a scratch primary home, a clone of this repository marked `.fm-secondmate-home` as the mate home, and the compiled stand-in agent from `fm_agent_standin`:
+
+```sh
+FM_SPAWN_NO_GUARD=1 bin/fm-spawn.sh sm-lab "$R/mate" --secondmate --backend hc --harness "$R/bin/claude/claude 600"
+```
+
+| Step | Result |
+| --- | --- |
+| Spawn | `spawned sm-lab harness=claude kind=secondmate mode=secondmate yolo=off window=<lab-session>:t1 worktree=<mate home>`; meta carried `backend=hc`, `hc_session=<lab-session>`, `hc_terminal=t1`, `home=<mate home>`, and no `hc_keep=`. |
+| Labels from `hc get` | `{"firstmate.home":"firstmate-c97873da","firstmate.task":"fm-sm-lab","herdr.space":"fm-2ndmate-sm-lab-5d49bc03","herdr.tab":"2ndmate-sm-lab-5d49bc03-fm-sm-lab"}` - the identity split through a real spawn. |
+| `bin/fm-send.sh sm-lab ...` | Exit 0; `001.msg` in the mate's steering inbox, and the terminal screen showed the doorbell line. |
+| `fm_backend_agent_state hc` while the agent ran | `alive`. |
+| Agent ended with `fm_backend_send_key hc <t> C-c`, leaving its terminal | `dead`. |
+| `fm_secondmate_liveness_probe ... full` on that | `status=relaunchable state=dead kill=1 cause=confirmed agent absence on existing endpoint where=backend=hc`. |
+| `fm_secondmate_liveness_relaunch` (the guarded respawn the sweep runs) | Exit 0; closed `t1`, created `t2` with byte-identical labels, `alive` again, record rebound to `<lab-session>:t2`, and `.secondmate-relaunch-sm-lab` held one `attempt` and one `relaunched` row. |
+| `bin/fm-teardown.sh sm-lab` | `teardown sm-lab complete (window <lab-session>:t2, worktree <mate home>)`; `hc ls --all` was empty and no task record remained. |
+
+Both lab sessions tore down with their fleet tripwires intact.
+`bin/fm-control.sh sm-lab exit` refused on this mate with `composer state is 'unknown', not proven empty`: the stand-in renders no composer, which is the composer gate doing its job rather than an hc limit, so the control-plane verbs on a mate are listed below as unverified.
+
 ### Live guard
 
 `tests/fm-backend-hc-liveness-live-e2e.test.sh` on this host inside an `fm-hclab-*` lab session (hc 0.1.14, 2026-10-30):
@@ -4018,5 +4052,6 @@ Real Herdr.app exercise on 2026-11-02: the official herdr-app 0.1.11 bundle (sha
 ### Not verified
 
 - A spawn with a real harness rather than the stand-in.
+- `bin/fm-control.sh <id> exit` and `relaunch` on a secondmate against a real harness: the stand-in's missing composer stops both at the shared composer gate, so only the capability gates and the absence refusal are covered, by `tests/fm-backend-hc.test.sh` against the fake CLI.
 - `send --wait`'s `started`/`working` proof against a real status-reporting harness; the lab run covered a non-reporting shell, whose verdict falls to the composer screen.
 - Native `status.state` reported by a real harness launched through `bin/fm-spawn.sh`.

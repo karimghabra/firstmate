@@ -12,7 +12,8 @@
 # Covers one task lifecycle through the bin/fm-backend.sh dispatcher: binary
 # and generation gates, container ensure, create, submitted input, cwd
 # tracking, capture, agent state for a shell and for an agent-named process,
-# and a proven close.
+# and a proven close, plus a secondmate terminal's identity and presentation
+# labels read back from the core.
 #
 # Skips cleanly (exit 0, "skip: hc not found ...") when no herdr-core binary
 # is installed (optional-binary gate); to pin a specific binary run
@@ -135,4 +136,35 @@ fm_backend_kill hc "$T" || fail "kill failed"
 assert_equals "$(fm_backend_agent_state hc "$T")" missing "a closed terminal is missing"
 fm_backend_kill hc "$T" || fail "closing an already-closed terminal must be a silent success"
 pass "hc smoke: kill closes and removes the terminal"
+
+# A second mate's terminal, read back from the real core: the identity labels
+# stay the launching home's, because that home's reads, steering, recovery, and
+# close all match on them, while the space and tab come from the mate's own
+# home so the mate groups with the workers that home launches. The mate home
+# here groups per project, which must not move the mate itself out of that
+# home's one space (docs/hc-backend.md "Secondmate terminals").
+MATE_HOME=$TMP_ROOT/mate
+mkdir -p "$MATE_HOME/config"
+MATE_HOME=$(cd "$MATE_HOME" && pwd -P)
+printf 'sm-smoke\n' > "$MATE_HOME/.fm-secondmate-home"
+printf 'project\n' > "$MATE_HOME/config/hc-spaces"
+MATE_LABEL=fm-sm-smoke
+HOME_TAG=$(fm_backend_hometag)
+MATE_TAG=$(FM_HOME=$MATE_HOME FM_ROOT=$MATE_HOME fm_backend_hometag)
+[ "$MATE_TAG" != "$HOME_TAG" ] || fail "the mate home must tag apart from the home launching it"
+MATE_ADDR=$(fm_backend_hc_create_task "$SES" "$MATE_LABEL" "$MATE_HOME" "$MATE_HOME" "$MATE_HOME") \
+  || fail "create_task failed for a secondmate terminal"
+MATE_T="$SES:$MATE_ADDR"
+MATE_LABELS=$(fm_backend_hc_get "$MATE_T" \
+  | jq -r '[.labels["firstmate.task"], .labels["firstmate.home"], .labels["herdr.space"], .labels["herdr.tab"]] | @tsv') \
+  || fail "could not read the secondmate terminal's labels back from the core"
+printf '# secondmate labels (task, home, space, tab): %s\n' "$MATE_LABELS"
+assert_equals "$MATE_LABELS" \
+  "$(printf '%s\t%s\tfm-%s\t%s-%s' "$MATE_LABEL" "$HOME_TAG" "$MATE_TAG" "$MATE_TAG" "$MATE_LABEL")" \
+  "a secondmate terminal must keep this home's identity and take the mate home's space and tab"
+mate_path_is_home() { [ "$(fm_backend_hc_current_path "$MATE_T" "$MATE_LABEL")" = "$MATE_HOME" ]; }
+wait_for 10 mate_path_is_home \
+  || fail "the mate's shell did not start in its own home (got $(fm_backend_hc_current_path "$MATE_T" "$MATE_LABEL"))"
+fm_backend_kill hc "$MATE_T" "" "$MATE_LABEL" || fail "closing the secondmate terminal failed"
+pass "hc smoke: a secondmate terminal keeps this home's identity and takes the mate home's space and tab"
 echo FM_TEST_COMPLETE
