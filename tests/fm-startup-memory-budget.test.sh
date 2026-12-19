@@ -16,7 +16,7 @@ make_fake_toolchain() {
   local dir=$1 fakebin
   fakebin=$(fm_fakebin "$dir")
   fm_fake_exit0 "$fakebin" node chrome-devtools-axi
-  fm_fake_version_tool "$fakebin" lavish-axi FM_FAKE_LAVISH_AXI_VERSION 0.1.46
+  fm_fake_version_tool "$fakebin" lavish-axi FM_FAKE_LAVISH_AXI_VERSION 0.1.80
   cat > "$fakebin/gh-axi" <<'SH'
 #!/usr/bin/env bash
 if [ "${1:-}" = --version ]; then
@@ -27,7 +27,7 @@ SH
   cat > "$fakebin/quota-axi" <<'SH'
 #!/usr/bin/env bash
 if [ "${1:-}" = --version ]; then
-  printf '%s\n' 'quota-axi 0.1.29 (fake)'
+  printf '%s\n' 'quota-axi 0.1.51 (fake)'
 fi
 exit 0
 SH
@@ -37,8 +37,12 @@ exit 0
 SH
   cat > "$fakebin/treehouse" <<'SH'
 #!/usr/bin/env bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' "${FM_FAKE_TREEHOUSE_VERSION:-treehouse version v3.1.8 (fake)}"
+  exit 0
+fi
 if [ "${1:-}" = get ] && [ "${2:-}" = --help ]; then
-  printf '%s\n' 'Usage: treehouse get [--lease]'
+  printf '%s\n' 'Usage: treehouse get [--lease] [--root <dir>]'
 fi
 SH
   cat > "$fakebin/no-mistakes" <<'SH'
@@ -50,7 +54,7 @@ SH
   cat > "$fakebin/tasks-axi" <<'SH'
 #!/usr/bin/env bash
 case "${1:-}:${2:-}" in
-  --version:*) printf '%s\n' '0.2.4' ;;
+  --version:*) printf '%s\n' '0.2.6' ;;
   update:--help) printf '%s\n' '--archive-body' ;;
   mv:--help) printf '%s\n' 'usage: tasks-axi mv <id> [<id>...]' ;;
 esac
@@ -181,11 +185,9 @@ test_budget_accounting_reports_all_three_files_and_safe_failure() {
     "report did not account for captain memory"
   assert_contains "$out" 'file=data/captain-shared.md bytes=7 estimated_tokens=3 status=present' \
     "report did not account for shared memory"
-  assert_contains "$out" 'file=data/standing-orders.md bytes=0 estimated_tokens=0 status=absent' \
-    "report did not account for absent standing orders"
   assert_contains "$out" 'file=data/learnings.md bytes=0 estimated_tokens=0 status=absent' \
     "report did not account for absent learnings"
-  assert_contains "$out" 'total_estimated_tokens=5' "report total was not the sum of all four files"
+  assert_contains "$out" 'total_estimated_tokens=5' "report total was not the sum of all three files"
   assert_contains "$out" 'budget_status=within-budget' "report did not classify the initial total"
 
   printf 'abcdefabcdefabcdefabcdef\n' > "$home/data/learnings.md"
@@ -204,7 +206,7 @@ test_budget_accounting_reports_all_three_files_and_safe_failure() {
   assert_contains "$out" 'memory file is not an ordinary regular file' \
     "accounting failure did not identify the unsafe memory file"
   [ "$(<"$outside")" = outside ] || fail "accounting failure changed a symlink target"
-  pass "budget accounting sums the four startup files and reports safe failures"
+  pass "budget accounting sums the three startup files and reports safe failures"
 }
 
 new_propagation_world() {
@@ -282,7 +284,7 @@ test_primary_budget_converges_with_exact_reread_and_safe_failures() {
     "budget propagation did not enqueue the pointer to its exact reread generation"
   assert_contains "$(<"$log")" "Firstmate instruction waiting: list " \
     "budget propagation did not ring the durable inbox doorbell"
-  assert_contains "$(<"$log")" "/state/sm.inbox'/*.msg" \
+  assert_contains "$(<"$log")" "'sm.inbox' steering inbox" \
     "budget propagation doorbell did not identify the durable inbox"
 
   outside="$world/unsafe-budget"

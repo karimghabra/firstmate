@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Behavior tests for primary-authoritative shared captain-preference inheritance.
 #
-# The narrow shared surface is exactly data/captain-shared.md and
-# data/standing-orders.md.
+# The narrow shared surface is exactly data/captain-shared.md.
 # data/captain.md and data/learnings.md remain domain-local in every home.
 set -u
 
@@ -68,7 +67,7 @@ assert_secondmate_write_fails() {
 }
 
 test_first_copy_readonly_and_local_files_preserved() {
-  local rec primary second report out
+  local rec primary second report out qcount
   rec=$(new_home_pair first-copy)
   primary=${rec%%|*}
   second=${rec#*|}
@@ -91,75 +90,136 @@ test_first_copy_readonly_and_local_files_preserved() {
   [ -z "$out" ] || fail "unchanged convergence should stay quiet: $out"
   assert_grep $'data/captain-shared.md\tunchanged\t' "$report" "unchanged bytes should report unchanged"
   assert_shared_readonly "$second/data/captain-shared.md"
-  pass "shared captain first copy converges, is read-only, and preserves local captain/learnings files"
-}
 
-# data/standing-orders.md rides the same inheritance contract as
-# data/captain-shared.md: the primary's copy wins, it lands read-only in every
-# secondmate home, and the replacement is atomic so a destination is never left
-# holding a partially written file.
-test_standing_orders_file_propagates_read_only() {
-  local rec primary second report out orders mode_before
-  rec=$(new_home_pair standing-orders)
-  primary=${rec%%|*}
-  second=${rec#*|}
-  report="$TMP_ROOT/standing-orders.report"
-  write_shared "$primary/data/captain-shared.md" "shared v1"
-
-  # First copy: the file lands read-only and byte-identical.
-  orders=$(printf '%s\n%s' '- No em dash.' '- Reproduce bugs end to end before fixing.')
-  printf '%s\n' "$orders" > "$primary/data/standing-orders.md"
-  out=$(FM_CONFIG_INHERIT_REPORT="$report" propagate_secondmate_inheritance "$primary" "$second") \
-    || fail "propagating data/standing-orders.md failed"
-  [ -z "$out" ] || fail "first standing-orders copy should not emit a quarantine diagnostic: $out"
-  cmp -s "$primary/data/standing-orders.md" "$second/data/standing-orders.md" \
-    || fail "data/standing-orders.md did not converge into the secondmate home"
-  assert_shared_readonly "$second/data/standing-orders.md"
-  assert_secondmate_write_fails "$second/data/standing-orders.md"
-  assert_grep $'data/standing-orders.md\tpushed\t' "$report" \
-    "the standing-orders file should report pushed"
-
-  # Unchanged bytes converge quietly and keep the read-only mode.
+  write_shared "$primary/data/captain-shared.md" "shared v2"
   : > "$report"
   out=$(FM_CONFIG_INHERIT_REPORT="$report" propagate_secondmate_inheritance "$primary" "$second")
-  [ -z "$out" ] || fail "unchanged standing-orders convergence should stay quiet: $out"
-  assert_grep $'data/standing-orders.md\tunchanged\t' "$report" \
-    "unchanged standing-orders bytes should report unchanged"
-  assert_shared_readonly "$second/data/standing-orders.md"
+  [ -z "$out" ] || fail "source-only edit should not emit a quarantine diagnostic: $out"
+  cmp -s "$primary/data/captain-shared.md" "$second/data/captain-shared.md" \
+    || fail "source-only edit did not converge secondmate shared preferences"
+  qcount=$(find "$second/data" -name '.captain-shared.md.quarantine.*' | wc -l | tr -d ' ')
+  [ "$qcount" -eq 0 ] || fail "source-only edit quarantined an untouched inherited destination"
+  assert_grep $'data/captain-shared.md\tpushed\t' "$report" "source-only edit should report pushed"
+  assert_not_contains "$(cat "$report")" "quarantined local drift" \
+    "source-only edit should not report local drift"
+  assert_shared_readonly "$second/data/captain-shared.md"
+  pass "shared captain first copy, unchanged copy, and source-only edit stay quiet"
+}
 
-  # A changed primary re-converges the secondmate copy.
-  printf '%s\n' "$orders" > "$primary/data/standing-orders.md"
-  printf '%s\n' '- Fix lint and flaky tests on sight.' >> "$primary/data/standing-orders.md"
+test_true_divergence_after_inherit_still_quarantines() {
+  local rec primary second report out diag qpath qcount
+  rec=$(new_home_pair true-divergence)
+  primary=${rec%%|*}
+  second=${rec#*|}
+  write_shared "$primary/data/captain-shared.md" "shared v1"
+  report="$TMP_ROOT/true-divergence.report"
+  out=$(FM_CONFIG_INHERIT_REPORT="$report" propagate_secondmate_inheritance "$primary" "$second")
+  [ -z "$out" ] || fail "setup inherit should stay quiet: $out"
+
+  chmod u+w "$second/data/captain-shared.md"
+  write_shared "$second/data/captain-shared.md" "local edit after inherit"
+  chmod "$FM_SHARED_CAPTAIN_MODE" "$second/data/captain-shared.md"
+  write_shared "$primary/data/captain-shared.md" "shared v2"
   : > "$report"
-  FM_CONFIG_INHERIT_REPORT="$report" propagate_secondmate_inheritance "$primary" "$second" >/dev/null \
-    || fail "re-propagating changed standing orders failed"
-  cmp -s "$primary/data/standing-orders.md" "$second/data/standing-orders.md" \
-    || fail "a changed data/standing-orders.md did not re-converge"
-  assert_shared_readonly "$second/data/standing-orders.md"
+  out=$(FM_CONFIG_INHERIT_REPORT="$report" propagate_secondmate_inheritance "$primary" "$second")
+  diag=$(printf '%s\n' "$out" | grep '^SECONDMATE_SYNC: secondmate home ' || true)
+  [ -n "$diag" ] || fail "edited destination should emit a SECONDMATE_SYNC diagnostic"
+  qpath=${diag##* at }
+  assert_grep "local edit after inherit" "$qpath" "true-divergence quarantine lost the edited bytes"
+  cmp -s "$primary/data/captain-shared.md" "$second/data/captain-shared.md" \
+    || fail "true-divergence convergence did not install primary bytes"
+  qcount=$(find "$second/data" -name '.captain-shared.md.quarantine.*' | wc -l | tr -d ' ')
+  [ "$qcount" -eq 1 ] || fail "true-divergence should leave exactly one quarantine artifact"
+  assert_grep $'data/captain-shared.md\tpushed\tquarantined local drift at '"$qpath" "$report" \
+    "true-divergence push should name the quarantine artifact"
+  pass "shared captain true divergence after inherit is still quarantined"
+}
 
-  # An unwritable destination directory must leave the prior copy intact and
-  # read-only rather than truncating it: propagation is atomic or skipped.
-  mode_before=$(file_mode "$second/data/standing-orders.md")
-  printf '%s\n' '- A further order.' >> "$primary/data/standing-orders.md"
-  chmod 500 "$second/data"
+test_interrupted_publication_matching_source_does_not_quarantine() {
+  local rec primary second report out qcount
+  rec=$(new_home_pair interrupted-pub)
+  primary=${rec%%|*}
+  second=${rec#*|}
+  write_shared "$primary/data/captain-shared.md" "shared v1"
+  report="$TMP_ROOT/interrupted-pub.report"
+  out=$(FM_CONFIG_INHERIT_REPORT="$report" propagate_secondmate_inheritance "$primary" "$second")
+  [ -z "$out" ] || fail "setup inherit should stay quiet: $out"
+
+  write_shared "$primary/data/captain-shared.md" "shared v2"
+  chmod u+w "$second/data/captain-shared.md"
+  cp "$primary/data/captain-shared.md" "$second/data/captain-shared.md"
+  chmod "$FM_SHARED_CAPTAIN_MODE" "$second/data/captain-shared.md"
+
   : > "$report"
-  FM_CONFIG_INHERIT_REPORT="$report" propagate_secondmate_inheritance "$primary" "$second" >/dev/null 2>&1
-  chmod 700 "$second/data"
-  assert_present "$second/data/standing-orders.md" \
-    "a failed standing-orders copy removed the destination file"
-  assert_equals "$mode_before" "$(file_mode "$second/data/standing-orders.md")" \
-    "a failed standing-orders copy changed the destination mode"
-  grep -q 'A further order' "$second/data/standing-orders.md" \
-    && fail "a failed standing-orders copy partially wrote the destination"
+  out=$(FM_CONFIG_INHERIT_REPORT="$report" propagate_secondmate_inheritance "$primary" "$second")
+  [ -z "$out" ] || fail "destination already matching the new source should not quarantine: $out"
+  qcount=$(find "$second/data" -name '.captain-shared.md.quarantine.*' | wc -l | tr -d ' ')
+  [ "$qcount" -eq 0 ] || fail "interrupted publication matching source created a quarantine artifact"
+  assert_grep $'data/captain-shared.md\tunchanged\t' "$report" \
+    "destination already matching source should report unchanged"
+  assert_shared_readonly "$second/data/captain-shared.md"
 
-  # An absent primary file mirrors absence downstream.
-  rm -f "$primary/data/standing-orders.md"
+  write_shared "$primary/data/captain-shared.md" "shared v3"
   : > "$report"
-  FM_CONFIG_INHERIT_REPORT="$report" propagate_secondmate_inheritance "$primary" "$second" >/dev/null 2>&1
-  assert_absent "$second/data/standing-orders.md" \
-    "an absent primary data/standing-orders.md was not mirrored downstream"
+  out=$(FM_CONFIG_INHERIT_REPORT="$report" propagate_secondmate_inheritance "$primary" "$second")
+  [ -z "$out" ] || fail "healed receipt should accept a later source-only edit quietly: $out"
+  cmp -s "$primary/data/captain-shared.md" "$second/data/captain-shared.md" \
+    || fail "later source-only edit after healed receipt did not converge"
+  qcount=$(find "$second/data" -name '.captain-shared.md.quarantine.*' | wc -l | tr -d ' ')
+  [ "$qcount" -eq 0 ] || fail "later source-only edit after healed receipt quarantined"
+  pass "interrupted publication that already matches source heals without quarantine"
+}
 
-  pass "data/standing-orders.md propagates read-only, converges on change, and is atomic or skipped"
+# The remote secondmate route reaches the same destination through
+# bin/fm-remote-inherit.sh, so it owes the same answer: an untouched inherited
+# copy is ordinary convergence, a locally edited one is drift worth keeping.
+remote_put_shared() {
+  local home=$1 payload=$2 generation=$3 bytes hash
+  bytes=$(LC_ALL=C wc -c < "$payload" | tr -d ' ')
+  hash=$(fm_inherit_sha256 "$payload") || fail "cannot hash remote inheritance payload"
+  PATH="$BASE_PATH" FM_HOME="$home" "$ROOT/bin/fm-remote-inherit.sh" \
+    put data/captain-shared.md "$bytes" "$hash" "$generation" < "$payload" 2>&1
+}
+
+remote_quarantine_count() {
+  find "$1/data" -name 'captain-shared.md.remote-quarantine-*' | wc -l | tr -d ' '
+}
+
+test_remote_receiver_accepts_source_only_edit_without_quarantine() {
+  local home source out qpath
+  home="$TMP_ROOT/remote-receiver/home"
+  source="$TMP_ROOT/remote-receiver/source.md"
+  mkdir -p "$home/data" "$home/config" "$TMP_ROOT/remote-receiver"
+
+  write_shared "$source" "shared v1"
+  out=$(remote_put_shared "$home" "$source" 1) || fail "remote first inherit failed: $out"
+  assert_contains "$out" "pushed: data/captain-shared.md" "remote first inherit did not publish"
+  assert_shared_readonly "$home/data/captain-shared.md"
+
+  write_shared "$source" "shared v2"
+  out=$(remote_put_shared "$home" "$source" 2) || fail "remote source-only edit failed: $out"
+  assert_not_contains "$out" "quarantined:" \
+    "remote source-only edit quarantined an untouched inherited copy"
+  [ "$(remote_quarantine_count "$home")" -eq 0 ] \
+    || fail "remote source-only edit left a recovery copy for an untouched destination"
+  cmp -s "$source" "$home/data/captain-shared.md" \
+    || fail "remote source-only edit did not converge the destination"
+  assert_shared_readonly "$home/data/captain-shared.md"
+
+  chmod u+w "$home/data/captain-shared.md"
+  write_shared "$home/data/captain-shared.md" "remote local edit"
+  chmod "$FM_SHARED_CAPTAIN_MODE" "$home/data/captain-shared.md"
+  write_shared "$source" "shared v3"
+  out=$(remote_put_shared "$home" "$source" 3) || fail "remote divergent inherit failed: $out"
+  assert_contains "$out" "quarantined:" "remote edited destination was replaced without a recovery copy"
+  [ "$(remote_quarantine_count "$home")" -eq 1 ] \
+    || fail "remote divergence should leave exactly one recovery copy"
+  qpath=$(find "$home/data" -name 'captain-shared.md.remote-quarantine-*')
+  assert_grep "remote local edit" "$qpath" "remote quarantine lost the edited bytes"
+  cmp -s "$source" "$home/data/captain-shared.md" \
+    || fail "remote divergent inherit did not install the primary bytes"
+  assert_shared_readonly "$home/data/captain-shared.md"
+  pass "remote receiver accepts a source-only edit quietly and still quarantines real drift"
 }
 
 test_drift_quarantine_collision_and_repeated_convergence() {
@@ -258,6 +318,20 @@ test_unsafe_artifacts_and_failure_restore_readonly_mode() {
   assert_grep "unsafe destination" "$err" "unsafe destination hardlink error should be explicit"
   rm -f "$second/data/captain-shared.md" "$other"
 
+  # Root reads a mode-000 file regardless, which would make this case vacuous.
+  if [ "$(id -u)" != 0 ]; then
+    write_shared "$second/data/captain-shared.md" "unreadable local bytes"
+    chmod 000 "$second/data/captain-shared.md"
+    err="$TMP_ROOT/unreadable-dest.err"
+    propagate_secondmate_inheritance "$primary" "$second" >/dev/null 2>"$err"; rc=$?
+    chmod 600 "$second/data/captain-shared.md"
+    [ "$rc" -ne 0 ] || fail "an unhashable destination should not converge silently"
+    assert_grep "failed to hash destination" "$err" "unhashable destination error should be explicit"
+    assert_grep "unreadable local bytes" "$second/data/captain-shared.md" \
+      "unhashable destination was replaced without keeping its bytes"
+    rm -f "$second/data/captain-shared.md"
+  fi
+
   write_shared "$second/data/captain-shared.md" "permission drift"
   chmod "$FM_SHARED_CAPTAIN_MODE" "$second/data/captain-shared.md"
   before_mode=$(file_mode "$second/data/captain-shared.md")
@@ -273,6 +347,31 @@ test_unsafe_artifacts_and_failure_restore_readonly_mode() {
   pass "unsafe shared captain artifacts are rejected and failure restores read-only mode"
 }
 
+test_header_check_names_the_missing_phrase() {
+  local valid_path missing_path out rc
+
+  valid_path="$TMP_ROOT/valid-header.md"
+  shared_header > "$valid_path"
+  out=$(shared_captain_header_valid "$valid_path"); rc=$?
+  [ "$rc" -eq 0 ] || fail "the valid fixture header should still pass"
+  [ -z "$out" ] || fail "a passing header should not report a missing phrase, got: $out"
+
+  missing_path="$TMP_ROOT/missing-phrase-header.md"
+  cat > "$missing_path" <<'EOF'
+# Shared captain preferences
+
+This file is main-authoritative in the main firstmate home.
+In secondmate homes it is read-only in secondmate homes.
+Route new captain-preference discoveries to the main firstmate through marked status or a document pointer.
+EOF
+  out=$(shared_captain_header_valid "$missing_path"); rc=$?
+  [ "$rc" -ne 0 ] || fail "a header missing a required phrase should still fail"
+  assert_contains "$out" "must not be edited there" \
+    "the failure should name the one phrase this header is missing"
+
+  pass "the header check names the first required phrase it did not find, without widening the accept set"
+}
+
 make_fake_spawn_toolchain() {
   local dir=$1 fakebin
   fakebin="$dir/fakebin"
@@ -281,7 +380,13 @@ make_fake_spawn_toolchain() {
 #!/usr/bin/env bash
 exit 0
 SH
-  chmod +x "$fakebin/tmux"
+  # Shadows any real herdr on BASE_PATH and records every call it receives.
+  cat > "$fakebin/herdr" <<SH
+#!/usr/bin/env bash
+printf '%s\\n' "\$*" >> "$dir/herdr-calls"
+exit 1
+SH
+  chmod +x "$fakebin/tmux" "$fakebin/herdr"
   printf '%s\n' "$fakebin"
 }
 
@@ -289,7 +394,7 @@ SH
 add_bootstrap_compatible_tools() {
   local fakebin=$1
   fm_fake_exit0 "$fakebin" node chrome-devtools-axi gh treehouse
-  fm_fake_version_tool "$fakebin" lavish-axi FM_FAKE_LAVISH_AXI_VERSION 0.1.46
+  fm_fake_version_tool "$fakebin" lavish-axi FM_FAKE_LAVISH_AXI_VERSION 0.1.80
   cat > "$fakebin/gh-axi" <<'SH'
 #!/usr/bin/env bash
 if [ "${1:-}" = --version ]; then
@@ -309,7 +414,7 @@ SH
   cat > "$fakebin/tasks-axi" <<'SH'
 #!/usr/bin/env bash
 case "${1:-} ${2:-}" in
-  "--version ") printf '%s\n' '0.2.4' ;;
+  "--version ") printf '%s\n' '0.2.6' ;;
   "update --help") printf '%s\n' 'usage: tasks-axi update <id> [flags]' '  --archive-body' ;;
   "mv --help") printf '%s\n' 'usage: tasks-axi mv <id> [<id>...] --to <path-or-dir>' ;;
 esac
@@ -318,7 +423,7 @@ SH
   cat > "$fakebin/quota-axi" <<'SH'
 #!/usr/bin/env bash
 if [ "${1:-}" = --version ]; then
-  printf '%s\n' '0.1.29'
+  printf '%s\n' '0.1.51'
   exit 0
 fi
 exit 0
@@ -367,16 +472,18 @@ EOF
   write_shared "$data_override/captain-shared.md" "shared from override"
   fakebin=$(make_fake_spawn_toolchain "$w")
 
-  PATH="$fakebin:$BASE_PATH" TMUX='' \
+  # HERDR_ENV=1 is what a run from inside a Herdr pane inherits.
+  PATH="$fakebin:$BASE_PATH" TMUX='' HERDR_ENV=1 \
     FM_ROOT_OVERRIDE="$root" FM_HOME="$home" \
     FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$data_override" \
     FM_PROJECTS_OVERRIDE="$home/projects" FM_CONFIG_OVERRIDE="$home/config" \
     FM_SPAWN_NO_GUARD=1 \
-    "$ROOT/bin/fm-spawn.sh" sm "$sm" codex --secondmate >/dev/null 2>&1 || true
+    "$ROOT/bin/fm-spawn.sh" sm "$sm" codex --backend tmux --secondmate >/dev/null 2>&1 || true
 
   cmp -s "$data_override/captain-shared.md" "$sm/data/captain-shared.md" \
     || fail "spawn convergence point did not copy shared captain preferences from FM_DATA_OVERRIDE"
   assert_shared_readonly "$sm/data/captain-shared.md"
+  assert_absent "$w/herdr-calls" "spawn convergence point called herdr: $(cat "$w/herdr-calls" 2>/dev/null)"
   pass "spawn convergence point propagates data/captain-shared.md from FM_DATA_OVERRIDE"
 }
 
@@ -439,46 +546,37 @@ EOF
   pass "fm-config-push convergence point updates changed shared captain source bytes from FM_DATA_OVERRIDE"
 }
 
-# The standing orders reach a spawned crewmate or scout through the brief, and
-# they reach firstmate and every secondmate through this digest. Both persistent
-# kinds run the same session start in their own home, so printing the file here
-# is the whole coverage mechanism for them.
-test_session_start_digest_prints_standing_orders() {
-  local rec w root home _sm fakebin out section
-  rec=$(new_git_world session-start-standing-orders)
-  IFS='|' read -r w root home _sm <<EOF
+test_config_push_source_only_edit_after_inherit_stays_quiet() {
+  local rec w root home sm data_override out
+  rec=$(new_git_world config-push-source-only)
+  IFS='|' read -r w root home sm <<EOF
 $rec
 EOF
-  fakebin=$(make_fake_spawn_toolchain "$w")
-  add_bootstrap_compatible_tools "$fakebin"
-  fm_fake_exit0 "$fakebin" pgrep
+  data_override="$w/primary-data-override"
+  mkdir -p "$data_override"
+  {
+    printf 'window=firstmate:fm-sm\n'
+    printf 'kind=secondmate\n'
+    printf 'home=%s\n' "$sm"
+  } > "$home/state/sm.meta"
+  write_shared "$data_override/captain-shared.md" "inherited shared bytes"
+  PATH="$BASE_PATH" FM_HOME="$home" FM_ROOT_OVERRIDE="$root" \
+    FM_DATA_OVERRIDE="$data_override" \
+    "$ROOT/bin/fm-config-push.sh" >/dev/null 2>&1
+  write_shared "$data_override/captain-shared.md" "updated shared bytes"
 
-  # Absent: the digest must say so explicitly rather than omit the file.
-  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_ROOT_OVERRIDE="$root" \
-    "$ROOT/bin/fm-session-start.sh")
-  section=$(printf '%s\n' "$out" | awk '/^data\/standing-orders\.md \(shared/ { f = 1; next } f && /^data\/learnings\.md/ { exit } f')
-  [ -n "$section" ] || fail "session-start digest did not print a data/standing-orders.md subsection"
-  assert_contains "$section" "ABSENT" \
-    "an absent data/standing-orders.md should be flagged ABSENT in the digest"
+  out=$(PATH="$BASE_PATH" FM_HOME="$home" FM_ROOT_OVERRIDE="$root" \
+    FM_DATA_OVERRIDE="$data_override" \
+    "$ROOT/bin/fm-config-push.sh" 2>/dev/null)
 
-  # Present: the digest must carry its contents.
-  printf '%s\n' '- No em dash.' '- Fix lint and flaky tests on sight.' \
-    > "$home/data/standing-orders.md"
-  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_ROOT_OVERRIDE="$root" \
-    "$ROOT/bin/fm-session-start.sh")
-  section=$(printf '%s\n' "$out" | awk '/^data\/standing-orders\.md \(shared/ { f = 1; next } f && /^data\/learnings\.md/ { exit } f')
-  assert_contains "$section" "- No em dash." \
-    "session-start digest did not render data/standing-orders.md contents"
-  assert_contains "$section" "- Fix lint and flaky tests on sight." \
-    "session-start digest truncated data/standing-orders.md contents"
-  assert_not_contains "$section" "ABSENT" \
-    "a present data/standing-orders.md was still flagged ABSENT"
-
-  # The read-once contract must name it, or the agent is told to re-read it.
-  section=$(printf '%s\n' "$out" | awk '/^READ-ONCE CONTRACT$/ { f = 1 } /^FLEET STATE$/ { f = 0 } f')
-  assert_contains "$section" "data/standing-orders.md" \
-    "read-once contract should name standing-orders.md among the files it covers"
-  pass "session-start digest prints data/standing-orders.md, or flags it ABSENT"
+  assert_contains "$out" "data/captain-shared.md: pushed" \
+    "config-push should report the shared file source-only update"
+  assert_not_contains "$out" "quarantined local drift" \
+    "config-push source-only edit after inherit should not report drift"
+  cmp -s "$data_override/captain-shared.md" "$sm/data/captain-shared.md" \
+    || fail "config-push source-only edit after inherit did not converge"
+  assert_shared_readonly "$sm/data/captain-shared.md"
+  pass "fm-config-push source-only edit after inherit stays quiet"
 }
 
 test_session_start_digest_labels_shared_file_and_read_once_rule() {
@@ -504,14 +602,17 @@ EOF
 }
 
 test_first_copy_readonly_and_local_files_preserved
-test_standing_orders_file_propagates_read_only
+test_true_divergence_after_inherit_still_quarantines
+test_interrupted_publication_matching_source_does_not_quarantine
+test_remote_receiver_accepts_source_only_edit_without_quarantine
 test_drift_quarantine_collision_and_repeated_convergence
 test_missing_source_mirrors_absence_without_losing_local_bytes
 test_unsafe_artifacts_and_failure_restore_readonly_mode
 test_spawn_convergence_point_copies_shared_file
 test_bootstrap_convergence_point_copies_shared_file
 test_config_push_convergence_point_updates_changed_source
+test_config_push_source_only_edit_after_inherit_stays_quiet
 test_session_start_digest_labels_shared_file_and_read_once_rule
-test_session_start_digest_prints_standing_orders
+test_header_check_names_the_missing_phrase
 
 echo "# all fm-shared-captain-inheritance tests passed"

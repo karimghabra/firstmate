@@ -1,50 +1,54 @@
 #!/usr/bin/env bash
-# Quota process-event adapter: the falling edge (quota running out) and the
-# rising edge (a quota window refreshing).
+# Quota-exhaustion process-event adapter.
 #
 # Usage:
-#   fm-procevent-quota.sh arm [--interval <secs>] [--threshold <percent>] [--provider <provider>]
-#   fm-procevent-quota.sh arm --refresh [--interval <secs>] [--provider <provider>] [--window <window-id>]
-#   fm-procevent-quota.sh poll [--interval <secs>] [--threshold <percent>] [--provider <provider>] [--timeout <secs>]
-#   fm-procevent-quota.sh poll --refresh [--interval <secs>] [--provider <provider>] [--window <window-id>] [--timeout <secs>]
+#   fm-procevent-quota.sh arm [--refresh] [--interval <secs>] [--threshold <percent>] [--window <id>] [--provider <provider>]
+#   fm-procevent-quota.sh poll [--refresh] [--interval <secs>] [--threshold <percent>] [--window <id>] [--provider <provider>] [--timeout <secs>]
 #   fm-procevent-quota.sh classify <result-file>
 #   fm-procevent-quota.sh terminal <result-file>
 #   fm-procevent-quota.sh source-id [--refresh] [--provider <provider>]
 #   fm-procevent-quota.sh retire [--refresh] [--provider <provider>]
 #
-# arm        Register a recurring quota-axi --json poll that wakes firstmate.
-#            Without --refresh it watches the falling edge and fires when the
-#            tracked provider's effectivePercentRemaining drops below
+# arm        Register a recurring quota-axi --json poll that wakes firstmate
+#            when the tracked provider's effectivePercentRemaining drops below
 #            <threshold> (default 10%) or when its runway.status becomes
-#            exhausted_now. With --refresh it watches the rising edge and fires
-#            when the binding quota window turns over and its headroom is back
-#            at or above 25%; the exact rule is below. Both conditions are
-#            deterministic, the action is only the durable
-#            `check: procevent:quota:<seq>` wake, and the watch is registered
-#            through `bin/fm-procevent.sh register`. Deciding what to dispatch
-#            on a refreshed window is firstmate's judgment about queued work and
-#            is never bound into the watch.
+#            exhausted_now. The condition is deterministic, the action is only
+#            the durable `check: procevent:quota:<seq>` wake, and the watch is
+#            registered through `bin/fm-procevent.sh register`.
 # poll       The blocking child the generic runner executes; never run this
-#            directly in a conversational turn.
+#            directly in a conversational turn. It polls `quota-axi --json`
+#            until quota drops below the threshold, invalid quota data stops
+#            the watch, or three consecutive transient command failures stop
+#            it. Missing or incompatible tools stop it immediately, and a
+#            successful read resets the command-failure streak.
 # classify   Print the captured outcome class: low, exhausted, refreshed,
 #            error, or unknown.
 # terminal   Every quota poll is terminal because the source fires at most once.
 # source-id  Print the canonical source id.
-# retire     Stop the matching watch, retire the registration, and for a refresh
-#            watch discard its recorded window baseline. Idempotent.
+# retire     Stop the aggregate watch, or the matching provider watch when
+#            --provider is supplied, and retire the registration.
 #
-# The canonical source id is `quota` for the aggregate falling-edge watch and
-# `quota-refresh` for the aggregate refresh watch. A provider named with
-# --provider sets the tracked provider and appends `-<provider>` to that id, so
-# both edges can be armed for the same provider at the same time.
+# With --provider, each poll asks quota-axi for only that provider so it
+# does not consume other providers' rate limits. The source id is
+# `quota-<provider>`. Without a provider, the aggregate watch (`quota`)
+# requests all providers.
+#
+# Snapshots may be quota-axi schema 5 or 6 (bin/fm-quota-axi-lib.sh owns the
+# validator). Both watches evaluate each matching account row independently,
+# without combining quotas. Details preserve each row's accountKey when present.
+#
+# --refresh arms the opposite edge as a separate source, so both edges can watch
+# the same provider at the same time: the canonical source id is `quota` for the
+# aggregate falling-edge watch and `quota-refresh` for the aggregate refresh
+# watch, each gaining `-<provider>` when --provider names one.
 #
 # Refresh-edge mechanics, because this is the part that is easy to get wrong:
 #
-#   * The watch pins one window - provider plus window id - and records that
-#     window's `resetsAt` boundary and `percentRemaining` in a durable baseline
-#     under `state/quota-refresh/`. Every arm starts a fresh baseline, and a
-#     baseline recorded for another provider or another explicit --window is
-#     treated as absent and re-established.
+#   * The watch pins one window - provider, account row, and window id - and
+#     records that window's `resetsAt` boundary and `percentRemaining` in a
+#     durable baseline under `state/quota-refresh/`. Every arm starts a fresh
+#     baseline, and a baseline recorded for another provider, another account
+#     row, or another explicit --window is treated as absent and re-established.
 #   * Without --window the pinned window is the binding one - the window whose
 #     exhaustion stops dispatch - read from quotaSemantics.effectiveAvailability:
 #     the tightest scope is an exhausted_now one if any, otherwise the one with
@@ -72,7 +76,8 @@
 #     snapshot, a `resetsAt` that is present but does not parse, or a missing or
 #     out-of-range `percentRemaining` leaves the baseline untouched and keeps
 #     polling. A quota-axi failure or a malformed snapshot is reported as an
-#     error outcome exactly as the falling-edge watch reports it.
+#     error outcome exactly as the falling-edge watch reports it, under the same
+#     consecutive-failure budget.
 #   * Firing leaves the baseline untouched; only arm and retire replace or
 #     discard it. The runner captures the outcome only after the poll exits, so
 #     a poll relaunched after a lost capture reports the same turnover again
@@ -97,6 +102,12 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 
 DEFAULT_INTERVAL=60
 DEFAULT_THRESHOLD=10
+# Consecutive transient quota-axi read failures before poll goes terminal.
+# Missing and incompatible tools bypass this budget. No config knob on purpose.
+MAX_CONSECUTIVE_READ_FAILURES=3
+
+# The refresh edge's own thresholds, deliberately not configurable: they are
+# part of what "the window turned over" means, not a tuning knob.
 REFRESH_RESTORE=25
 REFRESH_MIN_ADVANCE=300
 
@@ -107,43 +118,6 @@ BASELINE_DIR="$STATE/quota-refresh"
 CANONICAL_SOURCE_ID=
 PROVIDER=
 MODE=low
-
-# Shared ISO-8601 to epoch-seconds normalizer. quota-axi emits both
-# `...Z` and `...+00:00`, with and without fractional seconds, so the boundary
-# comparison must not depend on the platform's `date` accepting either. jq's
-# own mktime treats its argument as UTC on every platform, and the numeric
-# offset is subtracted here, so an unparseable timestamp becomes null rather
-# than a wrong instant.
-# shellcheck disable=SC2016  # single quotes are deliberate: this is a literal jq program.
-ISO_EPOCH_JQ='
-def iso_epoch:
-  if type != "string" then null
-  else
-    (capture("^(?<y>[0-9]{4})-(?<mo>[0-9]{2})-(?<d>[0-9]{2})[Tt ](?<h>[0-9]{2}):(?<mi>[0-9]{2}):(?<s>[0-9]{2})(\\.[0-9]+)?(?<off>[Zz]|[+-][0-9]{2}:?[0-9]{2})$") // null) as $c
-    | if $c == null then null
-      else
-        ([($c.y | tonumber), (($c.mo | tonumber) - 1), ($c.d | tonumber),
-          ($c.h | tonumber), ($c.mi | tonumber), ($c.s | tonumber), 0, 0] | mktime) as $utc
-        | (if ($c.off | test("^[Zz]$")) then 0
-           else
-             ($c.off | capture("^(?<sg>[+-])(?<oh>[0-9]{2}):?(?<om>[0-9]{2})$")) as $o
-             | ((($o.oh | tonumber) * 3600) + (($o.om | tonumber) * 60))
-               * (if $o.sg == "-" then -1 else 1 end)
-           end) as $offset
-        | $utc - $offset
-      end
-  end;
-def window_reading($p):
-  select(type == "object")
-  | select((.id | type) == "string" and (.id | length) > 0)
-  | {provider: $p, id: .id, resetsAt: .resetsAt, epoch: (.resetsAt | iso_epoch),
-     percentRemaining: .percentRemaining}
-  | select(.resetsAt == null or .epoch != null)
-  | select((.percentRemaining | type) == "number"
-           and .percentRemaining >= 0 and .percentRemaining <= 100);
-def reading_row:
-  .provider, .id, (.resetsAt // ""), ((.epoch // "") | tostring), (.percentRemaining | tostring);
-'
 
 usage() {
   awk '
@@ -199,17 +173,88 @@ valid_epoch() {
 
 num_ge() { jq -en --arg a "${1-}" --arg b "${2-}" '($a | tonumber) >= ($b | tonumber)' >/dev/null 2>&1; }
 
-# quota_json [timeout]
-# Run `quota-axi --json` bounded by the given timeout. A missing or incompatible
-# quota-axi is an error condition, not a signal to fire.
-quota_json() {
-  local timeout=${1:-} output
-  if [ -n "$timeout" ]; then
-    fm_quota_axi_compatible "$timeout" >/dev/null 2>&1 || return 2
-    output=$(fm_run_timed "$timeout" quota-axi --json 2>/dev/null </dev/null) || return 2
+# Shared ISO-8601 to epoch-seconds normalizer. quota-axi emits both
+# `...Z` and `...+00:00`, with and without fractional seconds, so the boundary
+# comparison must not depend on the platform's `date` accepting either. jq's
+# own mktime treats its argument as UTC on every platform, and the numeric
+# offset is subtracted here, so an unparseable timestamp becomes null rather
+# than a wrong instant.
+# A reading carries the account row it came from, empty on a schema-5 snapshot
+# or any row without an accountKey, so the pinned window stays bound to one
+# account row rather than being read off whichever row happens to come first.
+# shellcheck disable=SC2016  # single quotes are deliberate: this is a literal jq program.
+ISO_EPOCH_JQ='
+def iso_epoch:
+  if type != "string" then null
   else
-    fm_quota_axi_compatible >/dev/null 2>&1 || return 2
-    output=$(quota-axi --json 2>/dev/null </dev/null) || return 2
+    (capture("^(?<y>[0-9]{4})-(?<mo>[0-9]{2})-(?<d>[0-9]{2})[Tt ](?<h>[0-9]{2}):(?<mi>[0-9]{2}):(?<s>[0-9]{2})(\\.[0-9]+)?(?<off>[Zz]|[+-][0-9]{2}:?[0-9]{2})$") // null) as $c
+    | if $c == null then null
+      else
+        ([($c.y | tonumber), (($c.mo | tonumber) - 1), ($c.d | tonumber),
+          ($c.h | tonumber), ($c.mi | tonumber), ($c.s | tonumber), 0, 0] | mktime) as $utc
+        | (if ($c.off | test("^[Zz]$")) then 0
+           else
+             ($c.off | capture("^(?<sg>[+-])(?<oh>[0-9]{2}):?(?<om>[0-9]{2})$")) as $o
+             | ((($o.oh | tonumber) * 3600) + (($o.om | tonumber) * 60))
+               * (if $o.sg == "-" then -1 else 1 end)
+           end) as $offset
+        | $utc - $offset
+      end
+  end;
+def window_reading($p; $account):
+  select(type == "object")
+  | select((.id | type) == "string" and (.id | length) > 0)
+  | {provider: $p, account: $account, id: .id, resetsAt: .resetsAt,
+     epoch: (.resetsAt | iso_epoch), percentRemaining: .percentRemaining}
+  | select(.resetsAt == null or .epoch != null)
+  | select((.percentRemaining | type) == "number"
+           and .percentRemaining >= 0 and .percentRemaining <= 100);
+def account_of: (.accountKey // "") | if type == "string" then . else "" end;
+def reading_row:
+  .provider, .account, .id, (.resetsAt // ""), ((.epoch // "") | tostring),
+  (.percentRemaining | tostring);
+'
+
+# quota_json [timeout]
+# Run `quota-axi --json` bounded by the given timeout.
+# Exit status: 0 prints JSON; 1 timed out; 2 missing; 3 incompatible; 4 other failure.
+# A missing or incompatible quota-axi is an error condition, not a signal to fire.
+# Callers tolerate a bounded streak of 1/4 before going terminal; 2/3 stay distinct.
+# Each path probes --version once, validates that captured text through
+# fm_quota_axi_version_compatible, then probes --json once.
+# A slow or failing probe stays 1/4; "incompatible" is reserved for an actual
+# unsupported or unparseable version string.
+quota_json() {
+  local timeout=${1:-} output rc=0
+  local -a provider_args=()
+  [ -z "$PROVIDER" ] || provider_args=(--provider "$PROVIDER")
+  if ! command -v quota-axi >/dev/null 2>&1; then
+    return 2
+  fi
+  if [ -n "$timeout" ]; then
+    rc=0
+    output=$(fm_run_timed "$timeout" quota-axi --version 2>/dev/null </dev/null) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      if fm_timed_out "$rc"; then
+        return 1
+      fi
+      return 4
+    fi
+    fm_quota_axi_version_compatible "$output" || return 3
+    rc=0
+    output=$(fm_run_timed "$timeout" quota-axi --json ${provider_args[@]+"${provider_args[@]}"} 2>/dev/null </dev/null) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      if fm_timed_out "$rc"; then
+        return 1
+      fi
+      return 4
+    fi
+  else
+    rc=0
+    output=$(quota-axi --version 2>/dev/null </dev/null) || rc=$?
+    [ "$rc" -eq 0 ] || return 4
+    fm_quota_axi_version_compatible "$output" || return 3
+    output=$(quota-axi --json ${provider_args[@]+"${provider_args[@]}"} 2>/dev/null </dev/null) || return 4
   fi
   printf '%s\n' "$output"
 }
@@ -229,19 +274,10 @@ condition_status() {
       elif any($known[]; .effectivePercentRemaining < ($threshold | tonumber)) then "low"
       else "healthy"
       end;
-    if (.providers | type) != "array" then "error"
-    elif $provider == "" then
-      if (.providers | length) == 0 then "healthy"
-      elif ([.providers[]?.quotaSemantics.effectiveAvailability[]?] | length) == 0 then "healthy"
-      else classify([.providers[]?.quotaSemantics.effectiveAvailability[]?])
-      end
-    else
-      ([.providers[]? | select(.provider == $provider)] | first) as $p |
-      if ($p // null) == null then "error"
-      elif ($p.quotaSemantics.effectiveAvailability | length) == 0 and
-           ($p.quotaSemantics.status == "unknown" or $p.quotaSemantics.status == "partial") then "healthy"
-      else classify($p.quotaSemantics.effectiveAvailability // [])
-      end
+    .providers |= map(select($provider == "" or .provider == $provider)) |
+    if (.providers | length) == 0 and $provider != "" then "error"
+    elif ([.providers[]?.quotaSemantics.effectiveAvailability[]?] | length) == 0 then "healthy"
+    else classify([.providers[]?.quotaSemantics.effectiveAvailability[]?])
     end
   ' 2>/dev/null || printf 'error\n'
 }
@@ -258,33 +294,28 @@ details() {
       elif ($known | length) > 0 then ($known | min_by(.effectivePercentRemaining))
       else null
       end;
-    if $provider == "" then
+    [.providers[]? | select($provider == "" or .provider == $provider) |
+      {provider}
+      + (if has("accountKey") then {accountKey} else {} end)
+      + {best: best_detail(.quotaSemantics.effectiveAvailability // [])}
+    ] as $summary |
+    if $provider == "" or ($summary | length) > 1 then
       {
-        provider: "aggregate",
-        summary: [
-          (.providers[]? |
-            { provider: .provider,
-              best: best_detail(.quotaSemantics.effectiveAvailability // [])
-            }
-          )
-        ]
+        provider: (if $provider == "" then "aggregate" else $provider end),
+        summary: $summary
       }
     else
-      (.providers[]? | select(.provider == $provider)) as $p |
-      {
-        provider: $provider,
-        best: best_detail($p.quotaSemantics.effectiveAvailability // [])
-      }
+      $summary[0] // {provider: $provider, best: null}
     end
   ' 2>/dev/null
 }
 
 # select_window <json> <provider> <window-id>
-# Print the window to pin as five lines - provider, id, resetsAt, epoch,
-# percentRemaining - or nothing when the snapshot names no pinnable window. An
-# explicit window id is taken as given; otherwise the binding window is read
-# from the tightest effectiveAvailability scope, and among tied limiting windows
-# the one resetting last wins. Only a window with a reset boundary can be pinned.
+# Print the window the refresh watch should pin, as a six-line record: provider,
+# account row, window id, resetsAt, its epoch, and percentRemaining. An explicit
+# window id is looked up directly; otherwise the binding window is derived from
+# the tightest effectiveAvailability scope, and among tied limiting windows the
+# one resetting last wins. Only a window with a reset boundary can be pinned.
 select_window() {
   local json=$1 provider=$2 window=$3
   printf '%s\n' "$json" | jq -r \
@@ -292,12 +323,14 @@ select_window() {
     "$ISO_EPOCH_JQ"'
     [ .providers[]? | select($provider == "" or .provider == $provider) ] as $ps
     | (if $window != "" then
-         [ $ps[] | . as $p | (.windows // [])[]? | window_reading($p.provider)
+         [ $ps[] | . as $p | (.windows // [])[]?
+           | window_reading($p.provider; ($p | account_of))
            | select(.id == $window) ]
        else
          ([ $ps[] | . as $p | (.quotaSemantics.effectiveAvailability // [])[]?
             | select(type == "object")
             | { provider: $p.provider,
+                account: ($p | account_of),
                 exhausted: ((.runway.status? // "") == "exhausted_now"),
                 eff: (if (.effectivePercentRemaining | type) == "number"
                       then .effectivePercentRemaining else null end),
@@ -308,32 +341,35 @@ select_window() {
           | first) as $b
          | if $b == null then []
            else
-             [ $ps[] | select(.provider == $b.provider) | . as $p
-               | (.windows // [])[]? | window_reading($p.provider)
+             [ $ps[]
+               | select(.provider == $b.provider and ((. | account_of) == $b.account))
+               | . as $p
+               | (.windows // [])[]?
+               | window_reading($p.provider; ($p | account_of))
                | select(.id as $id | any($b.ids[]; . == $id)) ]
            end
        end)
     | map(select(.epoch != null))
-    | sort_by(.epoch, .id, .provider)
+    | sort_by(.epoch, .id, .account, .provider)
     | last
     | if . == null then empty else reading_row end
   ' 2>/dev/null
 }
 
-# read_window <json> <provider> <window-id>
-# Print the pinned window's current reading in the same five-line shape, with
+# read_window <json> <provider> <account> <window-id>
+# Print the pinned window's current reading in the same six-line shape, with
 # empty resetsAt and epoch lines when the window reports no boundary, or
 # nothing when it is absent or unreadable.
 read_window() {
-  local json=$1 provider=$2 window=$3
+  local json=$1 provider=$2 account=$3 window=$4
   printf '%s\n' "$json" | jq -r \
-    --arg provider "$provider" --arg window "$window" \
+    --arg provider "$provider" --arg account "$account" --arg window "$window" \
     "$ISO_EPOCH_JQ"'
     [ .providers[]?
-      | select(.provider == $provider)
+      | select(.provider == $provider and ((. | account_of) == $account))
       | . as $p
       | (.windows // [])[]?
-      | window_reading($p.provider)
+      | window_reading($p.provider; ($p | account_of))
       | select(.id == $window)
     ]
     | first
@@ -341,10 +377,10 @@ read_window() {
   ' 2>/dev/null
 }
 
-W_PROVIDER='' W_ID='' W_RESETS='' W_EPOCH='' W_PERCENT=''
+W_PROVIDER='' W_ACCOUNT='' W_ID='' W_RESETS='' W_EPOCH='' W_PERCENT=''
 
 # parse_window_row <row>
-# Load a complete five-line window record into the W_* variables. A short,
+# Load a complete six-line window record into the W_* variables. A short,
 # empty, or otherwise incomplete record is refused, so a reading the adapter
 # cannot fully trust never reaches the boundary comparison; resetsAt and its
 # epoch are either both present or both empty. The record is newline-delimited
@@ -354,9 +390,9 @@ parse_window_row() {
   local row=${1-} fields=()
   [ -n "$row" ] || return 1
   mapfile -t fields <<< "$row"
-  [ "${#fields[@]}" -eq 5 ] || return 1
-  W_PROVIDER=${fields[0]} W_ID=${fields[1]} W_RESETS=${fields[2]}
-  W_EPOCH=${fields[3]} W_PERCENT=${fields[4]}
+  [ "${#fields[@]}" -eq 6 ] || return 1
+  W_PROVIDER=${fields[0]} W_ACCOUNT=${fields[1]} W_ID=${fields[2]}
+  W_RESETS=${fields[3]} W_EPOCH=${fields[4]} W_PERCENT=${fields[5]}
   [ -n "$W_PROVIDER" ] && [ -n "$W_ID" ] || return 1
   if [ -n "$W_RESETS" ]; then
     valid_epoch "$W_EPOCH" || return 1
@@ -382,9 +418,9 @@ snapshot_now() {
 
 baseline_file() { printf '%s/%s.baseline\n' "$BASELINE_DIR" "$1"; }
 
-# baseline_write <source-id> <provider> <window> <resetsAt> <epoch> <percent>
+# baseline_write <source-id> <provider> <account> <window> <resetsAt> <epoch> <percent>
 baseline_write() {
-  local id=$1 provider=$2 window=$3 resets=$4 epoch=$5 percent=$6 tmp file
+  local id=$1 provider=$2 account=$3 window=$4 resets=$5 epoch=$6 percent=$7 tmp file
   file=$(baseline_file "$id")
   (umask 077; mkdir -p "$BASELINE_DIR") || return 1
   [ -d "$BASELINE_DIR" ] && [ ! -L "$BASELINE_DIR" ] || return 1
@@ -392,6 +428,7 @@ baseline_write() {
   {
     printf 'source: %s\n' "$id"
     printf 'provider: %s\n' "$provider"
+    printf 'account: %s\n' "$account"
     printf 'window: %s\n' "$window"
     printf 'resets_at: %s\n' "$resets"
     printf 'resets_at_epoch: %s\n' "$epoch"
@@ -402,33 +439,49 @@ baseline_write() {
   mv -f -- "$tmp" "$file" || { rm -f -- "$tmp"; return 1; }
 }
 
-BL_PROVIDER='' BL_WINDOW='' BL_RESETS='' BL_EPOCH='' BL_PERCENT=''
+BL_PROVIDER='' BL_ACCOUNT='' BL_WINDOW='' BL_RESETS='' BL_EPOCH='' BL_PERCENT=''
 
 # baseline_read <source-id>
 # Load a complete, well-formed baseline into the BL_* variables. An incomplete
 # or corrupt record reads as absent, so the watch re-establishes it rather than
-# comparing against a value it cannot trust.
+# comparing against a value it cannot trust. The `account:` line must be
+# present, though its value is empty for a row with no accountKey: a record
+# written before account rows existed carries no such line and so reads as
+# absent, which re-pins it against the account row it really came from.
 baseline_read() {
-  local file key value
+  local file key value line account_seen=0
   file=$(baseline_file "$1")
   [ -f "$file" ] || return 1
-  BL_PROVIDER='' BL_WINDOW='' BL_RESETS='' BL_EPOCH='' BL_PERCENT=''
+  BL_PROVIDER='' BL_ACCOUNT='' BL_WINDOW='' BL_RESETS='' BL_EPOCH='' BL_PERCENT=''
   while IFS= read -r line || [ -n "$line" ]; do
-    key=${line%%: *}
+    key=${line%%:*}
     value=${line#*: }
     [ "$key" != "$line" ] || continue
+    [ "$value" != "$line" ] || value=''
     case "$key" in
       provider)          BL_PROVIDER=$value ;;
+      account)           BL_ACCOUNT=$value; account_seen=1 ;;
       window)            BL_WINDOW=$value ;;
       resets_at)         BL_RESETS=$value ;;
       resets_at_epoch)   BL_EPOCH=$value ;;
       percent_remaining) BL_PERCENT=$value ;;
     esac
   done < "$file"
+  [ "$account_seen" -eq 1 ] || return 1
   [ -n "$BL_PROVIDER" ] && [ -n "$BL_WINDOW" ] && [ -n "$BL_RESETS" ] || return 1
   valid_epoch "$BL_EPOCH" || return 1
   valid_percent "$BL_PERCENT" || return 1
   valid_window_id "$BL_WINDOW" || return 1
+}
+
+# establish_baseline <json> <provider> <window> -- prints the pinned row on success.
+establish_baseline() {
+  local json=$1 provider=$2 window=$3 row
+  row=$(select_window "$json" "$provider" "$window") || return 1
+  parse_window_row "$row" || return 1
+  baseline_write "$CANONICAL_SOURCE_ID" "$W_PROVIDER" "$W_ACCOUNT" "$W_ID" \
+    "$W_RESETS" "$W_EPOCH" "$W_PERCENT" || return 1
+  printf '%s\n' "$row"
 }
 
 cmd_source_id() {
@@ -443,15 +496,6 @@ cmd_source_id() {
   done
   resolve_provider "$provider"
   printf '%s\n' "$CANONICAL_SOURCE_ID"
-}
-
-# establish_baseline <json> <provider> <window> -- prints the pinned row on success.
-establish_baseline() {
-  local json=$1 provider=$2 window=$3 row
-  row=$(select_window "$json" "$provider" "$window") || return 1
-  parse_window_row "$row" || return 1
-  baseline_write "$CANONICAL_SOURCE_ID" "$W_PROVIDER" "$W_ID" "$W_RESETS" "$W_EPOCH" "$W_PERCENT" || return 1
-  printf '%s\n' "$row"
 }
 
 cmd_arm() {
@@ -486,8 +530,8 @@ cmd_arm() {
       # establish_baseline runs in a subshell here, so re-parse its printed
       # record rather than reading the W_* variables it set in that child.
       if row=$(establish_baseline "$json" "$PROVIDER" "$window") && parse_window_row "$row"; then
-        baseline_note=$(printf '%s %s resets %s at %s%%' \
-          "$W_PROVIDER" "$W_ID" "$W_RESETS" "$W_PERCENT")
+        baseline_note=$(printf '%s%s %s resets %s at %s%%' \
+          "$W_PROVIDER" "${W_ACCOUNT:+ ($W_ACCOUNT)}" "$W_ID" "$W_RESETS" "$W_PERCENT")
       elif [ -n "$window" ]; then
         die "quota-axi reports no usable window $window for ${PROVIDER:-any provider}"
       fi
@@ -518,6 +562,18 @@ emit_error() {
   printf 'detail: %s\n' "$detail"
   printf 'condition_polls: %s\n' "$polls"
   exit 0
+}
+
+# read_failure_detail <quota_json status> <consecutive failures>
+# Both edges report a spent read budget the same way, because a watch that
+# cannot read quota-axi is the same failure whichever edge it was watching.
+read_failure_detail() {
+  case "${1-}" in
+    1) printf '%s consecutive read failures; last quota-axi read timed out' "${2-}" ;;
+    2) printf 'quota-axi is missing' ;;
+    3) printf 'quota-axi is incompatible' ;;
+    *) printf '%s consecutive read failures; last quota-axi read failed' "${2-}" ;;
+  esac
 }
 
 # For use inside the runner: parse the spec argv and run one condition evaluation.
@@ -553,12 +609,20 @@ cmd_poll() {
 
 poll_low() {
   local interval=$1 threshold=$2 timeout=$3
-  local json detail status polls=0
+  local json detail status polls=0 consecutive_failures=0 read_rc
   while :; do
     polls=$((polls + 1))
-    if ! json=$(quota_json "${timeout:-}"); then
-      emit_error "$polls" 'quota-axi --json failed or quota-axi is missing/incompatible'
+    json=$(quota_json "${timeout:-}") && read_rc=0 || read_rc=$?
+    if [ "$read_rc" -ne 0 ]; then
+      consecutive_failures=$((consecutive_failures + 1))
+      if [ "$read_rc" -ne 2 ] && [ "$read_rc" -ne 3 ] && \
+         [ "$consecutive_failures" -lt "$MAX_CONSECUTIVE_READ_FAILURES" ]; then
+        sleep "$interval"
+        continue
+      fi
+      emit_error "$polls" "$(read_failure_detail "$read_rc" "$consecutive_failures")"
     fi
+    consecutive_failures=0
     status=$(condition_status "$json" "$PROVIDER" "$threshold")
     case "$status" in
       healthy) sleep "$interval"; continue ;;
@@ -576,12 +640,20 @@ poll_low() {
 
 poll_refresh() {
   local interval=$1 window=$2 timeout=$3
-  local json row polls=0 detail now
+  local json row polls=0 detail now consecutive_failures=0 read_rc
   while :; do
     polls=$((polls + 1))
-    if ! json=$(quota_json "${timeout:-}"); then
-      emit_error "$polls" 'quota-axi --json failed or quota-axi is missing/incompatible'
+    json=$(quota_json "${timeout:-}") && read_rc=0 || read_rc=$?
+    if [ "$read_rc" -ne 0 ]; then
+      consecutive_failures=$((consecutive_failures + 1))
+      if [ "$read_rc" -ne 2 ] && [ "$read_rc" -ne 3 ] && \
+         [ "$consecutive_failures" -lt "$MAX_CONSECUTIVE_READ_FAILURES" ]; then
+        sleep "$interval"
+        continue
+      fi
+      emit_error "$polls" "$(read_failure_detail "$read_rc" "$consecutive_failures")"
     fi
+    consecutive_failures=0
     if ! printf '%s\n' "$json" | fm_quota_json_valid; then
       emit_error "$polls" 'quota-axi --json returned a snapshot this adapter cannot read'
     fi
@@ -597,7 +669,7 @@ poll_refresh() {
     # An absent, incomplete, or unreadable window is uncertainty, not a
     # turnover: leave the recorded boundary in place so the refresh is still
     # detected later.
-    row=$(read_window "$json" "$BL_PROVIDER" "$BL_WINDOW")
+    row=$(read_window "$json" "$BL_PROVIDER" "$BL_ACCOUNT" "$BL_WINDOW")
     parse_window_row "$row" || { sleep "$interval"; continue; }
     now=$(snapshot_now "$json")
     # Three independent facts make a turnover, and every one of them is here
@@ -613,14 +685,15 @@ poll_refresh() {
       sleep "$interval"; continue
     fi
     detail=$(jq -nc \
-      --arg provider "$W_PROVIDER" --arg window "$W_ID" \
+      --arg provider "$W_PROVIDER" --arg account "$W_ACCOUNT" --arg window "$W_ID" \
       --arg prev_resets "$BL_RESETS" --arg resets "$W_RESETS" \
       --argjson prev_percent "$BL_PERCENT" --argjson percent "$W_PERCENT" '
-      { provider: $provider,
-        window: $window,
-        previous: {resetsAt: $prev_resets, percentRemaining: $prev_percent},
-        current: {resetsAt: (if $resets == "" then null else $resets end),
-                  percentRemaining: $percent} }')
+      { provider: $provider }
+      + (if $account == "" then {} else {accountKey: $account} end)
+      + { window: $window,
+          previous: {resetsAt: $prev_resets, percentRemaining: $prev_percent},
+          current: {resetsAt: (if $resets == "" then null else $resets end),
+                    percentRemaining: $percent} }')
     printf 'quota: %s\n' "$CANONICAL_SOURCE_ID"
     printf 'status: refreshed\n'
     printf 'detail: %s\n' "$detail"
@@ -651,7 +724,7 @@ cmd_terminal() {
 }
 
 cmd_retire() {
-  local id provider=''
+  local id provider=
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --refresh)  MODE=refresh; shift ;;
