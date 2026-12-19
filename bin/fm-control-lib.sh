@@ -427,10 +427,10 @@ fm_control_backend_supports_key() {  # <backend> <key>
 }
 
 # Whether <backend> has a recovery-grade agent-state classifier (its
-# state-verified answer). tmux, herdr, rex, and t3code implement
+# state-verified answer). tmux, herdr, rex, t3code, and hc implement
 # fm_backend_agent_state; zellij, orca, cmux, and paseo report `unverified`,
-# and tern's `tern process` and hc's `hc get` classifiers answer for display
-# but are not promoted, so no reading of theirs can prove an agent stopped.
+# and tern's `tern process` classifier answers for display but is not
+# promoted, so no reading of tern's can prove an agent stopped.
 # The control plane refuses a stop-proving verb there instead of reporting an
 # unprovable transition as success.
 fm_control_backend_state_verified() {  # <backend>
@@ -453,8 +453,10 @@ fm_control_backend_exit_supported() {  # <backend>
 # (T3 main; older nightlies refused a driver change outright), never the fresh
 # agent a relaunch promises. So t3code has no replacement to launch and a relaunch
 # is refused before anything is stopped (docs/t3code-backend.md "Active
-# limits"). zellij, orca, cmux, and paseo never reach this answer: they fail
-# fm_control_backend_state_verified first.
+# limits"). zellij, orca, cmux, paseo, and tern never reach this answer: they
+# fail fm_control_backend_state_verified first. hc can host a replacement: a
+# terminal outlives the program it started, so the launch line is typed into
+# the same address, exactly as tmux reuses a window.
 fm_control_backend_relaunch_supported() {  # <backend>
   fm_control_backend_capable "${1-}" relaunch
 }
@@ -516,6 +518,20 @@ fm_control_absence_recheck_applies() {  # <backend> <raw-state>
 #     on the verified server, while an unreachable server reads `unreadable`.
 #     The proof re-reads the thread, but exit and relaunch refuse before it:
 #     V2 has no session stop and a thread cannot host a replacement.
+#   hc CANNOT, for tmux's reason. A task's record names the hc SESSION, not
+#     the socket its core listens on, and hc resolves that socket from the
+#     reading process's own environment ($XDG_RUNTIME_DIR, else
+#     $XDG_STATE_HOME; docs/hc-backend.md "Runtime auto-detection"). A process
+#     whose XDG roots differ from the launching one therefore reaches a
+#     DIFFERENT core for the same session name - and contact starts one, which
+#     then answers not_found about a terminal it never hosted, while the real
+#     terminal is still alive on the first core. The structured not_found
+#     itself is sound; what it cannot establish is that it came from the right
+#     core. So hc always returns `unproven` and both verbs refuse, exactly as
+#     deadlocked as tmux and no worse. A secondmate is unaffected in practice:
+#     bin/fm-spawn.sh refuses to rebind a mate whose endpoint is gone and
+#     names the respawn path that owns that recovery, and a mate whose agent
+#     merely left its terminal reads `dead`, which needs no proof of absence.
 #   tmux CANNOT. `list-windows -a` describes only the server the CURRENT
 #     process addresses (its TMUX_TMPDIR/socket), and a task's record does not
 #     carry the endpoint's socket identity - so a different but running server
@@ -533,6 +549,9 @@ fm_control_endpoint_absence_verdict() {  # <backend> <target> [meta]
   case "$backend" in
     tmux)
       printf 'unproven\ttmux absence cannot be proven from a task record: the record does not carry the endpoint'"'"'s socket identity, and a server-wide window inventory only describes the tmux server this process addresses, so a window absent from it may still be alive on another'
+      ;;
+    hc)
+      printf 'unproven\thc absence cannot be proven from a task record: the record names the core SESSION rather than its socket, and hc resolves that socket from this process'"'"'s own XDG roots, so a not_found may come from a core started on contact here while the recorded terminal is still live on another'
       ;;
     herdr)
       # Start the RECORDED session's server (only the server - nothing is

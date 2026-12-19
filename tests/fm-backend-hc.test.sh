@@ -79,6 +79,7 @@ hc_shell() {  # <script>
     FM_HOME=$HOMEDIR FM_ROOT_OVERRIDE=$HOMEDIR \
     HC_SESSION=fmtest FM_HC_KEEP_TASKS=${CASE_HC_KEEP_TASKS:-0} bash -c '
       . "'"$FM_TEST_ROOT"'/bin/fm-backend.sh"
+      . "'"$FM_TEST_ROOT"'/bin/fm-control-lib.sh"
       fm_backend_source hc || { echo "source failed" >&2; exit 90; }
       HOMETAG=$(fm_backend_hometag)
       '"$1"
@@ -93,7 +94,14 @@ write_terminal() {
 }
 
 hometag_of() {
-  FM_HOME=$HOMEDIR FM_ROOT_OVERRIDE=$HOMEDIR bash -c '. "'"$FM_TEST_ROOT"'/bin/fm-backend.sh"; fm_backend_source hc; fm_backend_hometag'
+  hometag_of_home "$HOMEDIR"
+}
+
+# hometag_of_home <home>: the tag bin/fm-backend-hometag-lib.sh derives for an
+# arbitrary firstmate home, so a case can build the labels a secondmate home's
+# own terminals carry.
+hometag_of_home() {  # <home>
+  FM_HOME=$1 FM_ROOT_OVERRIDE=$1 bash -c '. "'"$FM_TEST_ROOT"'/bin/fm-backend.sh"; fm_backend_source hc; fm_backend_hometag'
 }
 
 # expect_refused <cmd...>: the command must exit nonzero.
@@ -205,6 +213,81 @@ test_create_task_space_follows_hc_spaces() {
   pass "hc: config/hc-spaces selects one space per home or per project, FM_HC_SPACE pins it, and a bad value refuses"
 }
 
+# A --secondmate launch is the one spawn whose terminal belongs to a DIFFERENT
+# home than the one whose records hold the task. Identity stays the launching
+# home's, because that home's reads, steering, recovery, and close all match on
+# it; the Herdr.app space and tab follow the mate's own home, so the mate and
+# every worker that home later launches group into one space. A mate is its
+# home's agent rather than one of its projects, so a mate home that groups per
+# project still puts the mate itself in that home's one space. Retention leases
+# a worktree and a mate's home is no lease, so the terminal is never kept.
+test_create_task_labels_a_secondmate_for_its_own_home() {
+  local tag mate mate_tag out
+  setup_case secondmate
+  printf '{"address":"t9"}\n' > "$D/run.json"
+  tag=$(hometag_of)
+  mate="$D/mate"
+  mkdir -p "$mate/config"
+  printf 'sm-games\n' > "$mate/.fm-secondmate-home"
+  printf 'project\n' > "$mate/config/hc-spaces"
+  mate_tag=$(hometag_of_home "$mate")
+  [ "$mate_tag" != "$tag" ] || fail "a secondmate home must tag apart from the home launching it"
+  CASE_HC_KEEP_TASKS=1 hc_shell 'fm_backend_hc_create_task fmtest fm-sm-games "'"$mate"'" "'"$mate"'" "'"$mate"'"' \
+    >/dev/null || fail "a secondmate create_task must succeed"
+  out=$(grep $'\x1frun\x1f' "$D/log")
+  assert_contains "$out" "firstmate.task=fm-sm-games"$'\x1f' "the mate's terminal must carry its task identity"
+  assert_contains "$out" "firstmate.home=$tag"$'\x1f' "identity must stay the launching home's, which reads and closes it"
+  assert_contains "$out" "herdr.space=fm-$mate_tag"$'\x1f' "the space must be the mate's own home space, not a per-project one"
+  assert_contains "$out" "herdr.tab=$mate_tag-fm-sm-games" "the tab must follow the mate's own home too"
+  assert_contains "$out" $'--cwd\x1f'"$mate"$'\x1f' "the mate's shell must start in its own home"
+  assert_not_contains "$out" $'\x1f--keep\x1f' "a mate's home is no leased worktree, so its terminal must never be kept"
+  : > "$D/log"
+  FM_HC_SPACE=pinned hc_shell 'fm_backend_hc_create_task fmtest fm-sm-games "'"$mate"'" "'"$mate"'" "'"$mate"'"' \
+    >/dev/null || fail "a pinned space must still create the mate's terminal"
+  out=$(grep $'\x1frun\x1f' "$D/log")
+  assert_contains "$out" "herdr.space=pinned"$'\x1f' "FM_HC_SPACE must pin a secondmate's space like any other task's"
+  assert_contains "$out" "firstmate.home=$tag"$'\x1f' "a pinned space must not move the identity labels"
+  pass "hc: a secondmate terminal keeps this home's identity and takes its own home's space and tab"
+}
+
+# The spawn gate itself: backend=hc no longer refuses --secondmate, however hc
+# was selected. The launch is driven far enough to pass the capability gate and
+# the runtime check, then stops at the missing home argument, so the case needs
+# no real core and no seeded mate home.
+hc_secondmate_spawn() {  # <dir> <config-dir> <FM_BACKEND-value> [fm-spawn args...]
+  local dir=$1 config=$2 backend=$3
+  shift 3
+  (unset TMUX HERDR_ENV CMUX_WORKSPACE_ID __CFBundleIdentifier REX_BLOCK TERM_PROGRAM \
+    HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE PASEO_AGENT_ID
+    PATH="$FB:$PATH" FM_HC_BIN="$FB/hc" FAKE_HC_DIR="$D" HC_SESSION=fmtest \
+      FM_BACKEND="$backend" FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" \
+      FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$config" \
+      FM_PROJECTS_OVERRIDE="$dir/projects" \
+      "$FM_TEST_ROOT/bin/fm-spawn.sh" sm-hc-test --secondmate "$@" 2>&1)
+}
+
+test_secondmate_spawn_is_accepted_on_hc() {
+  local dir out
+  setup_case secondmate-spawn
+  dir="$D/spawnhome"
+  mkdir -p "$dir/state" "$dir/data" "$dir/config" "$dir/config-hc" "$dir/projects"
+  printf 'hc\n' > "$dir/config-hc/backend"
+  printf claude > "$dir/config/secondmate-harness"
+  printf claude > "$dir/config-hc/secondmate-harness"
+  for case_args in "--backend hc" "env" "config"; do
+    case "$case_args" in
+      "--backend hc") out=$(hc_secondmate_spawn "$dir" "$dir/config" '' --backend hc) ;;
+      env) out=$(hc_secondmate_spawn "$dir" "$dir/config" hc) ;;
+      config) out=$(hc_secondmate_spawn "$dir" "$dir/config-hc" '') ;;
+    esac
+    assert_not_contains "$out" "does not support --secondmate" \
+      "backend=hc must no longer refuse a --secondmate spawn ($case_args)"
+    assert_contains "$out" "no firstmate home supplied or registered for sm-hc-test" \
+      "the --secondmate spawn should continue past the backend gate to the home check ($case_args)"
+  done
+  pass "fm-spawn.sh: backend=hc accepts --secondmate from a flag, the environment, or config/backend"
+}
+
 # make_platform_fakebin <dir>: a `uname` that reports FAKE_UNAME (or fails
 # when FAKE_UNAME_FAIL is set) and a `cygpath` that logs its arguments and,
 # per FAKE_CYGPATH (ok|fail|empty), prints a Windows bash path, fails, or
@@ -297,20 +380,75 @@ test_create_task_refuses_an_unresolved_git_bash() {
   pass "hc: create_task refuses when Git Bash cannot be resolved on Windows"
 }
 
+# write_task_meta <id> <kind> <harness>: the durable record fm-control resolves
+# an hc endpoint from, naming the stub's terminal t2 on session fmtest.
+write_task_meta() {  # <id> <kind> <harness>
+  mkdir -p "$HOMEDIR/state" "$HOMEDIR/data"
+  printf 'window=fmtest:t2\nendpoint_task_id=%s\nworktree=%s\nproject=%s\nharness=%s\nkind=%s\nbackend=hc\nhc_session=fmtest\nhc_terminal=t2\n' \
+    "$1" "$D" "$D" "$3" "$2" > "$HOMEDIR/state/$1.meta"
+}
+
+# hc_control <id> <verb...>: bin/fm-control.sh against the stub core and this
+# case's home. Prints combined output; the caller reads its status.
+hc_control() {  # <id> <verb...>
+  local id=$1
+  shift
+  FAKE_HC_DIR=$D PATH="$FB:$PATH" FM_HC_BIN="$FB/hc" FM_HOME=$HOMEDIR FM_ROOT_OVERRIDE=$HOMEDIR \
+    FM_STATE_OVERRIDE="$HOMEDIR/state" FM_DATA_OVERRIDE="$HOMEDIR/data" FM_CONTROL_POLL=0.05 \
+    "$FM_TEST_ROOT/bin/fm-control.sh" "$id" "$@" 2>&1
+}
+
 test_control_interrupt_delivers_the_harness_keys() {
   local tag out rc=0 id=hcint1
   setup_case interrupt
   tag=$(hometag_of)
   write_terminal "$D" t2 live "fm-$id" "$tag" 2.1.312 claude
-  mkdir -p "$HOMEDIR/state" "$HOMEDIR/data"
-  printf 'window=fmtest:t2\nendpoint_task_id=%s\nworktree=%s\nproject=%s\nharness=claude\nkind=scout\nbackend=hc\nhc_session=fmtest\nhc_terminal=t2\n' \
-    "$id" "$D" "$D" > "$HOMEDIR/state/$id.meta"
-  out=$(FAKE_HC_DIR=$D PATH="$FB:$PATH" FM_HC_BIN="$FB/hc" FM_HOME=$HOMEDIR FM_ROOT_OVERRIDE=$HOMEDIR \
-    FM_STATE_OVERRIDE="$HOMEDIR/state" FM_DATA_OVERRIDE="$HOMEDIR/data" FM_CONTROL_POLL=0.05 \
-    "$FM_TEST_ROOT/bin/fm-control.sh" "$id" interrupt 2>&1) || rc=$?
+  write_task_meta "$id" scout claude
+  out=$(hc_control "$id" interrupt) || rc=$?
   expect_code 0 "$rc" "interrupt on an hc task should succeed"$'\n'"$out"
   assert_contains "$(grep $'\x1fkeys\x1f' "$D/log")" $'keys\x1f--json\x1ft2\x1f--\x1fesc' "interrupt must press Escape on the recorded terminal"
-  pass "hc: fm-control interrupt delivers the harness's interrupt key"
+  assert_contains "$out" "verified=agent-alive" "a state-verified backend must prove the interrupt left the agent running"
+  pass "hc: fm-control interrupt delivers the harness's interrupt key and proves the agent survived it"
+}
+
+# hc answers the recovery-grade classifier, so the control plane may act on its
+# readings instead of refusing every stop-proving verb. A live terminal whose
+# foreground is only a shell holds no agent, which `exit` reports as already
+# stopped without typing anything into it.
+test_control_exit_acts_on_the_recovery_grade_classifier() {
+  local tag out rc=0 id=hcexit1
+  setup_case control-exit
+  tag=$(hometag_of)
+  write_terminal "$D" t2 live "fm-$id" "$tag" bash /bin/bash
+  write_task_meta "$id" scout claude
+  out=$(hc_control "$id" exit) || rc=$?
+  expect_code 0 "$rc" "exit on an agent-free hc terminal should succeed"$'\n'"$out"
+  assert_contains "$out" "already-stopped $id" "exit must report the agent already stopped"
+  assert_not_contains "$(cat "$D/log")" $'\x1fsend\x1f' "exit must type nothing into a terminal that holds no agent"
+  pass "hc: fm-control exit reads the agent-free terminal instead of refusing for want of a classifier"
+}
+
+# An endpoint hc no longer has reads `missing`, and hc cannot turn that into a
+# proof of absence: the record names the core session, not the socket, and hc
+# resolves that socket from the reading process's own XDG roots, so a
+# not_found can come from a core started here while the recorded terminal is
+# still live on another. Both recovery verbs must refuse rather than claim a
+# stop they cannot see, exactly as they do on tmux.
+test_absence_is_unproven_so_recovery_verbs_refuse() {
+  local tag out rc=0 verdict id=hcexit2
+  setup_case absence
+  tag=$(hometag_of)
+  write_task_meta "$id" scout claude
+  verdict=$(hc_shell 'fm_control_endpoint_absence_verdict hc fmtest:t2')
+  assert_contains "$verdict" "unproven" "hc must report absence as unproven"
+  assert_contains "$verdict" "names the core SESSION rather than its socket" \
+    "the refusal must name why a not_found cannot be attributed to the recorded core"
+  out=$(hc_control "$id" exit) || rc=$?
+  expect_code 1 "$rc" "exit must refuse an hc endpoint whose absence cannot be proven"$'\n'"$out"
+  assert_not_contains "$out" "endpoint-gone" "exit must not report a stop it cannot see"
+  assert_not_contains "$(cat "$D/log")" $'\x1fsend\x1f' "a refused exit must type nothing"
+  assert_not_contains "$(cat "$D/log")" $'\x1fkeys\x1f' "a refused exit must press no key"
+  pass "hc: a missing endpoint refuses both recovery verbs rather than being assumed gone"
 }
 
 test_foreign_or_unlabeled_terminal_gets_no_input_and_no_close() {
@@ -527,9 +665,13 @@ fm_test_run \
   test_create_task_is_independent_labeled_and_refuses_duplicates \
   test_create_task_keeps_terminal_only_when_requested \
   test_create_task_space_follows_hc_spaces \
+  test_create_task_labels_a_secondmate_for_its_own_home \
+  test_secondmate_spawn_is_accepted_on_hc \
   test_create_task_shell_follows_the_host_platform \
   test_create_task_refuses_an_unresolved_git_bash \
   test_control_interrupt_delivers_the_harness_keys \
+  test_control_exit_acts_on_the_recovery_grade_classifier \
+  test_absence_is_unproven_so_recovery_verbs_refuse \
   test_foreign_or_unlabeled_terminal_gets_no_input_and_no_close \
   test_invalid_session_never_reaches_hc \
   test_inherited_socket_never_overrides_the_session \

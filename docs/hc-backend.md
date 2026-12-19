@@ -87,7 +87,7 @@ Nothing here changes the remote `herdr` path.
 
 Two limits apply to auto-detection specifically:
 
-- A `--secondmate` spawn under an auto-detected hc fails the existing refusal rather than silently choosing another backend; set `config/backend` explicitly for a home that spawns secondmates.
+- A `--secondmate` spawn under an auto-detected hc launches the mate on the detected core, the same as an explicit one; the mate's record pins `backend=hc`, so its later recovery never depends on detection repeating.
 - Away-mode supervisor discovery and hc refusal are owned by [Away-mode supervisor backend](configuration.md#away-mode-supervisor-backend-fm_supervisor_backend--fm_supervisor_target).
 
 ## Task shape and metadata
@@ -107,6 +107,8 @@ The terminal carries these labels:
 | `firstmate.home` | `<hometag>` from `bin/fm-backend-hometag-lib.sh` | Keeps two homes with the same task id apart. |
 | `herdr.space` | `FM_HC_SPACE`, else from [`config/hc-spaces`](#herdrapp-spaces) | Groups tasks into Herdr.app spaces. |
 | `herdr.tab` | `<hometag>-fm-<id>` | One Herdr.app tab per task. |
+
+The two `firstmate.*` identity labels always name the home whose records hold the task; the two `herdr.*` presentation labels name the mate's own home on a [second mate's terminal](#secondmate-terminals) and this home's everywhere else.
 
 ```text
 backend=hc
@@ -143,6 +145,24 @@ Grouping is presentation only: recovery, reconciliation, teardown, and steering 
 [Runtime auto-detection](#runtime-auto-detection) checks whether the label is non-empty, independently of the grouping choice.
 Firstmate never names a space, and the app calls an unnamed space after its first terminal's current repository, so a per-project space shows its project's name while a shared space shows whichever task's repository is first.
 
+### Secondmate terminals
+
+A `--secondmate` spawn gets an ordinary hc terminal, so a second mate is a tab in the Herdr.app window and can be typed to at the machine like any other worker.
+It differs from a ship or scout terminal in four ways.
+
+- The shell starts in the mate's own firstmate home rather than a task worktree, and no Treehouse slot is leased for it.
+- `herdr.space` and `herdr.tab` are resolved from the mate's own home, so the mate and every worker that home later launches land in one space.
+  A mate is its home's agent rather than one of its projects, so it takes that home's `home`-mode space id whatever that home's own `config/hc-spaces` says: with the default grouping the mate and its workers share `fm-<mate hometag>`, and with `project` grouping the mate sits in that space with its per-project worker spaces beside it.
+  An `FM_HC_SPACE` pin in the spawn environment still wins, as it does for every other task.
+- `firstmate.task` and `firstmate.home` stay the launching home's, because that home's records, steering, recovery, and teardown are what read them back.
+  Forced retirement of a mate's home closes the mate's own children as that home, since those terminals carry the mate's tag.
+- Terminal retention is a worktree-lease feature, so a mate's terminal is never created with `--keep` and its record never carries `hc_keep=1`.
+  When Herdr Core restarts, the mate's terminal finishes with it, and the [session-start secondmate liveness sweep](configuration.md#liveness-classification) launches the mate again rather than reattaching.
+
+Recovery, steering, and retirement are the ordinary ones.
+The liveness sweep classifies the mate's terminal through the adapter's agent-state read: a terminal whose agent left reads `dead` and is closed and respawned, and a terminal hc no longer has reads `missing` and is respawned without a close.
+`bin/fm-control.sh <id> relaunch` replaces a mate's agent in its existing terminal; a mate whose terminal is gone is recovered by the respawn path instead, because hc [cannot prove absence](agent-control.md#reclaiming-a-task-whose-endpoint-is-gone).
+
 ## Operations
 
 | Operation | hc command |
@@ -169,7 +189,6 @@ Firstmate never names a space, and the app calls an unnamed space after its firs
 - hc reports one foreground process per terminal.
   When that process is a launcher, the adapter also reads the rest of its process group from `ps`, which works only for terminals on the local machine.
 - Right after a terminal starts, `hc get` can report no foreground process yet, and agent state reads `unreadable` until the shell is up.
-- `--secondmate` spawns are refused.
 - On a native-Windows host, only Git for Windows is measured starting the worker shell in the project directory.
   A standalone MSYS2 or Cygwin bash is unmeasured: their stock login profile changes to the home directory unless `CHERE_INVOKING` is set, and Firstmate does not set it.
 - A worker inherits `HC_SESSION`, `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`, and `HC_SCOPE` from its terminal, and the `config/launch-env-allowlist` floor keeps them; whether a real harness then reports native status under Firstmate's launch is not verified.
@@ -179,9 +198,9 @@ Firstmate never names a space, and the app calls an unnamed space after its firs
 
 ## Tests
 
-`tests/fm-backend-hc.test.sh` pins the adapter against a fake `hc`.
+`tests/fm-backend-hc.test.sh` pins the adapter against a fake `hc`, including the [secondmate terminal's](#secondmate-terminals) label split, that `bin/fm-spawn.sh --secondmate` is accepted however hc was selected, and that the recovery verbs act on the agent-state classifier while refusing an endpoint whose absence hc cannot prove.
 `tests/fm-backend-hc-liveness-live-e2e.test.sh` is the default-on live guard: it launches every installed harness bare in a private core and requires `alive`.
-`tests/fm-backend-hc-smoke.test.sh` drives the real binary in an isolated lab; [`bin/fm-hc-lab.sh`](../bin/fm-hc-lab.sh) owns the isolation and metadata-tripwire contract, and [`tests/hc-test-safety.sh`](../tests/hc-test-safety.sh) owns guarded test teardown.
+`tests/fm-backend-hc-smoke.test.sh` drives the real binary in an isolated lab, reading a secondmate terminal's identity and presentation labels back from the core; [`bin/fm-hc-lab.sh`](../bin/fm-hc-lab.sh) owns the isolation and metadata-tripwire contract, and [`tests/hc-test-safety.sh`](../tests/hc-test-safety.sh) owns guarded test teardown.
 `tests/fm-backend-hc-appdetect-smoke.test.sh` runs a real `bin/fm-spawn.sh` spawn in the same kind of lab for the app-terminal and explicit cases, and checks that a live app window never selects hc for a marker-less process and starts nothing for a session with no running core.
 For the restart smoke case and the version exercised, see [Adapter lifecycle](verification/runtime-backends.md#adapter-lifecycle).
 The smokes skip when no Core binary or `jq` is available.

@@ -610,8 +610,8 @@ fm_backend_capability() {  # <backend> <cap>
       ;;
     hc)
       cap_visible_capture=yes cap_push=no cap_keys='Escape Enter C-c C-u'
-      cap_state_verified=no cap_exit=yes cap_relaunch=no
-      cap_secondmate=no cap_remote_secondmate=no cap_supervisor=no
+      cap_state_verified=yes cap_exit=yes cap_relaunch=yes
+      cap_secondmate=yes cap_remote_secondmate=no cap_supervisor=no
       cap_required_tools='hc jq treehouse'
       ;;
     *)
@@ -1835,13 +1835,18 @@ fm_backend_endpoint_pid() {  # <backend> <target>
 # remains unverified because
 # its secondmate ghost-tab and agent-process recovery path has not been
 # empirically validated. Orca, cmux, paseo, and tern do not support secondmate
-# spawns. The t3code adapter maps the thread's V2 status through its one status
+# spawns; hc does (docs/hc-backend.md "Secondmate terminals"). The t3code
+# adapter maps the thread's V2 status through its one status
 # table (bin/backends/t3code.sh); there is no process to attribute locally.
 # Tern answers through the same process classifier from `tern process`, but
 # bin/fm-control-lib.sh's fm_control_backend_state_verified does not list it, so
 # no control-plane verb treats a Tern verdict as proof that an agent stopped.
-# hc classifies the one foreground process `hc get` reports through the same
-# classifier and is likewise absent from fm_control_backend_state_verified.
+# The hc adapter classifies the one foreground process `hc get` reports, plus
+# the rest of its local process group, through that same shared classifier, and
+# reads a structured not_found or a `finished` terminal as `missing`; it is
+# state-verified, so a kept terminal's fresh shell reads `dead` and a control
+# verb may act on that. Proving `missing` is a different question, and
+# fm_control_endpoint_absence_verdict owns hc's answer to it.
 fm_backend_agent_state() {  # <backend> <target>
   local backend=$1 target=$2
   fm_backend_source "$backend" || { printf 'unverified'; return 0; }
